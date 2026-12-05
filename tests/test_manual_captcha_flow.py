@@ -11,24 +11,40 @@
 """
 
 import asyncio
-import os
-import tempfile
 import unittest
 from pathlib import Path
-from unittest import mock
 
 FIXTURE = Path(__file__).parent / "fixtures" / "mock_captcha.html"
 FIXTURE_URL = FIXTURE.resolve().as_uri()
 
+try:
+    from playwright.async_api import async_playwright
+    PLAYWRIGHT_AVAILABLE = True
+except ImportError:
+    PLAYWRIGHT_AVAILABLE = False
+
+
+async def _ensure_chromium():
+    """浏览器未安装时跳过，避免 CI 因缺 chromium 失败。"""
+    if not PLAYWRIGHT_AVAILABLE:
+        raise unittest.SkipTest("需要 playwright")
+    try:
+        async with async_playwright() as p:
+            browser = await p.chromium.launch(
+                headless=True,
+                args=["--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage"],
+            )
+            await browser.close()
+    except Exception as exc:
+        raise unittest.SkipTest(f"Playwright 浏览器不可用: {exc}") from exc
+
 
 async def _run_flow():
     """在 mock 页上跑完整人工验证流程。"""
-    from playwright.async_api import async_playwright
-
     from utils.captcha_remote_control import captcha_controller
     from utils.manual_captcha import (
-        _wait_for_captcha_present,
         CAPTCHA_PRESENT_TIMEOUT,
+        _wait_for_captcha_present,
     )
 
     playwright = await async_playwright().start()
@@ -42,28 +58,23 @@ async def _run_flow():
         await page.goto(FIXTURE_URL, wait_until="domcontentloaded")
         await asyncio.sleep(0.5)
 
-        # 1. 必须能检测到滑块出现（旧实现首页无滑块 → 误判完成）
         appeared = await _wait_for_captcha_present(page, timeout=CAPTCHA_PRESENT_TIMEOUT)
         if not appeared:
             return {"ok": False, "stage": "captcha_not_present"}
 
-        # 2. 建会话
         await captcha_controller.create_session("mock-account", page)
 
-        # 3. 模拟用户拖滑块：按下 → 拖动 → 释放
         box_handle = await page.query_selector("#nc_scale")
         box_bbox = await box_handle.bounding_box()
         start_x = box_bbox["x"] + 20
         y = box_bbox["y"] + 20
         await page.mouse.move(start_x, y)
         await page.mouse.down()
-        # 分步拖动，模拟真实手势
         for step in range(1, 9):
             await page.mouse.move(start_x + step * 55, y + 2, steps=3)
             await asyncio.sleep(0.05)
         await page.mouse.up()
 
-        # 4. 滑块应消失 → 验证完成
         await asyncio.sleep(1)
         completed = await captcha_controller.check_completion("mock-account")
         return {"ok": completed, "stage": "done" if completed else "not_completed"}
@@ -72,50 +83,46 @@ async def _run_flow():
         await playwright.stop()
 
 
-class ManualCaptchaFlowTests(unittest.TestCase):
-    def test_flow_detects_slider_and_completes_after_drag(self):
-        result = asyncio.run(_run_flow())
+@unittest.skipUnless(PLAYWRIGHT_AVAILABLE, "需要 playwright")
+class ManualCaptchaFlowTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        await _ensure_chromium()
+
+    async def test_flow_detects_slider_and_completes_after_drag(self):
+        result = await _run_flow()
         self.assertTrue(result["ok"], f"流程失败于阶段: {result['stage']}")
 
-    def test_wait_for_captcha_present_detects_slider(self):
-        from playwright.async_api import async_playwright
+    async def test_wait_for_captcha_present_detects_slider(self):
         from utils.manual_captcha import _wait_for_captcha_present
 
-        async def _check():
-            async with async_playwright() as p:
-                browser = await p.chromium.launch(
-                    headless=True,
-                    args=["--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage"],
-                )
-                try:
-                    page = await browser.new_page()
-                    await page.goto(FIXTURE_URL, wait_until="domcontentloaded")
-                    await asyncio.sleep(0.3)
-                    return await _wait_for_captcha_present(page, timeout=10)
-                finally:
-                    await browser.close()
+        async with async_playwright() as p:
+            browser = await p.chromium.launch(
+                headless=True,
+                args=["--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage"],
+            )
+            try:
+                page = await browser.new_page()
+                await page.goto(FIXTURE_URL, wait_until="domcontentloaded")
+                await asyncio.sleep(0.3)
+                self.assertTrue(await _wait_for_captcha_present(page, timeout=10))
+            finally:
+                await browser.close()
 
-        self.assertTrue(asyncio.run(_check()))
-
-    def test_wait_for_captcha_present_returns_false_on_blank_page(self):
+    async def test_wait_for_captcha_present_returns_false_on_blank_page(self):
         """无滑块页面（如闲鱼首页）必须返回 False，不能误判为已出现。"""
-        from playwright.async_api import async_playwright
         from utils.manual_captcha import _wait_for_captcha_present
 
-        async def _check():
-            async with async_playwright() as p:
-                browser = await p.chromium.launch(
-                    headless=True,
-                    args=["--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage"],
-                )
-                try:
-                    page = await browser.new_page()
-                    await page.set_content("<html><body><p>hello</p></body></html>")
-                    return await _wait_for_captcha_present(page, timeout=3)
-                finally:
-                    await browser.close()
-
-        self.assertFalse(asyncio.run(_check()))
+        async with async_playwright() as p:
+            browser = await p.chromium.launch(
+                headless=True,
+                args=["--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage"],
+            )
+            try:
+                page = await browser.new_page()
+                await page.set_content("<html><body><p>hello</p></body></html>")
+                self.assertFalse(await _wait_for_captcha_present(page, timeout=3))
+            finally:
+                await browser.close()
 
 
 if __name__ == "__main__":

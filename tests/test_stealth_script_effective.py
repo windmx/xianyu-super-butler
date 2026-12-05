@@ -70,13 +70,26 @@ class StealthScriptEffectTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls._pw = sync_playwright().start()
-        cls._browser = cls._pw.chromium.launch(headless=True)
+        try:
+            cls._pw = sync_playwright().start()
+            cls._browser = cls._pw.chromium.launch(headless=True)
+        except Exception as exc:
+            if getattr(cls, "_pw", None) is not None:
+                try:
+                    cls._pw.stop()
+                except Exception:
+                    pass
+                cls._pw = None
+            raise unittest.SkipTest(f"Playwright 浏览器不可用: {exc}") from exc
 
     @classmethod
     def tearDownClass(cls):
-        cls._browser.close()
-        cls._pw.stop()
+        browser = getattr(cls, "_browser", None)
+        pw = getattr(cls, "_pw", None)
+        if browser is not None:
+            browser.close()
+        if pw is not None:
+            pw.stop()
 
     def _probe(self, expression):
         _, script = build_script()
