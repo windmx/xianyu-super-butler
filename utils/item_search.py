@@ -695,65 +695,72 @@ class XianyuSearcher:
                 await asyncio.to_thread(browser_limit.acquire_slot, "商品搜索")
                 self._browser_slot_held = True
 
-            playwright = await async_playwright().start()
-            
-            # 设置持久化数据目录（保存缓存、cookies等）
-            import tempfile
-            user_data_dir = os.path.join(tempfile.gettempdir(), 'xianyu_browser_cache')
-            os.makedirs(user_data_dir, exist_ok=True)
-            logger.info(f"使用持久化数据目录（保留缓存）: {user_data_dir}")
-            
-            # 简化的浏览器启动参数，避免冲突
-            browser_args = [
-                '--no-sandbox',
-                '--disable-setuid-sandbox',
-                '--disable-dev-shm-usage',
-                '--no-first-run',
-                '--disable-extensions',
-                '--disable-default-apps',
-                '--no-default-browser-check',
-                # 中文语言设置
-                '--lang=zh-CN',
-                '--accept-lang=zh-CN,zh,en-US,en'
-            ]
+            try:
+                playwright = await async_playwright().start()
+                self.playwright = playwright
 
-            # 只在确实是Docker环境时添加额外参数
-            if os.getenv('DOCKER_ENV') == 'true':
-                browser_args.extend([
-                    '--disable-gpu',
-                    # 移除--single-process参数，使用多进程模式提高稳定性
-                    # '--single-process'  # 注释掉，避免崩溃
-                ])
+                # 设置持久化数据目录（保存缓存、cookies等）
+                import tempfile
+                user_data_dir = os.path.join(tempfile.gettempdir(), 'xianyu_browser_cache')
+                os.makedirs(user_data_dir, exist_ok=True)
+                logger.info(f"使用持久化数据目录（保留缓存）: {user_data_dir}")
 
-            logger.info("正在启动浏览器（中文模式，持久化缓存）...")
-            
-            # 使用 launch_persistent_context 实现跨会话的缓存持久化
-            # 这样通过一次滑块验证后，下次搜索可以复用缓存，避免再次出现滑块
-            self.context = await playwright.chromium.launch_persistent_context(
-                user_data_dir,  # 第一个参数是用户数据目录，用于持久化
-                headless=True,  # 无头模式，后台运行
-                args=browser_args,
-                user_agent=CHROME_UA,
-                viewport={'width': 1280, 'height': 720},
-                locale='zh-CN',  # 设置语言为中文
-                # 持久化上下文会自动保存和加载：
-                # - Cookies
-                # - 缓存
-                # - LocalStorage
-                # - SessionStorage
-                # - 其他浏览器状态
-            )
-            
-            # launch_persistent_context 返回的是 context，不是 browser
-            # 需要通过 context.browser 获取 browser 对象
-            self.browser = self.context.browser
+                # 简化的浏览器启动参数，避免冲突
+                browser_args = [
+                    '--no-sandbox',
+                    '--disable-setuid-sandbox',
+                    '--disable-dev-shm-usage',
+                    '--no-first-run',
+                    '--disable-extensions',
+                    '--disable-default-apps',
+                    '--no-default-browser-check',
+                    # 中文语言设置
+                    '--lang=zh-CN',
+                    '--accept-lang=zh-CN,zh,en-US,en'
+                ]
 
-            logger.info("浏览器启动成功（持久化上下文已创建）...")
+                # 只在确实是Docker环境时添加额外参数
+                if os.getenv('DOCKER_ENV') == 'true':
+                    browser_args.extend([
+                        '--disable-gpu',
+                        # 移除--single-process参数，使用多进程模式提高稳定性
+                        # '--single-process'  # 注释掉，避免崩溃
+                    ])
 
-            logger.info("创建页面...")
-            self.page = await self.context.new_page()
+                logger.info("正在启动浏览器（中文模式，持久化缓存）...")
 
-            logger.info("浏览器初始化完成（缓存将持久化保存）")
+                # 使用 launch_persistent_context 实现跨会话的缓存持久化
+                # 这样通过一次滑块验证后，下次搜索可以复用缓存，避免再次出现滑块
+                self.context = await playwright.chromium.launch_persistent_context(
+                    user_data_dir,  # 第一个参数是用户数据目录，用于持久化
+                    headless=True,  # 无头模式，后台运行
+                    args=browser_args,
+                    user_agent=CHROME_UA,
+                    viewport={'width': 1280, 'height': 720},
+                    locale='zh-CN',  # 设置语言为中文
+                    # 持久化上下文会自动保存和加载：
+                    # - Cookies
+                    # - 缓存
+                    # - LocalStorage
+                    # - SessionStorage
+                    # - 其他浏览器状态
+                )
+
+                # launch_persistent_context 返回的是 context，不是 browser
+                # 需要通过 context.browser 获取 browser 对象
+                self.browser = self.context.browser
+
+                logger.info("浏览器启动成功（持久化上下文已创建）...")
+
+                logger.info("创建页面...")
+                self.page = await self.context.new_page()
+
+                logger.info("浏览器初始化完成（缓存将持久化保存）")
+            except Exception:
+                if self._browser_slot_held:
+                    self._browser_slot_held = False
+                    browser_limit.release_slot("商品搜索")
+                raise
 
     async def close_browser(self):
         """关闭浏览器（持久化上下文会自动保存缓存和cookies）"""
@@ -768,6 +775,13 @@ class XianyuSearcher:
             # persistent_context 的 browser 会在 context 关闭时自动关闭
             # 不需要单独关闭 browser
             self.browser = None
+            playwright = getattr(self, 'playwright', None)
+            if playwright is not None:
+                try:
+                    await playwright.stop()
+                except Exception as stop_e:
+                    logger.debug(f"停止 playwright 失败: {stop_e}")
+                self.playwright = None
             logger.debug("商品搜索器浏览器已关闭（缓存已保存）")
         except Exception as e:
             logger.warning(f"关闭商品搜索器浏览器时出错: {e}")

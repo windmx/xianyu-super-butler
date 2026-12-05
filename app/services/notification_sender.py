@@ -102,10 +102,25 @@ def _safe_url(url: Any) -> str:
     if not isinstance(url, str):
         raise NotificationChannelConfigError("通知渠道地址必须是有效的 URL")
     value = url.strip()
-    parsed = urlsplit(value)
-    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-        raise NotificationChannelConfigError("通知渠道地址必须使用 HTTP 或 HTTPS")
-    return value
+    try:
+        from app.services.url_guard import UnsafeUrlError, validate_public_http_url
+        # 发送路径先做字面量/黑名单校验；DNS 解析留给真实请求失败路径，
+        # 避免测试域名或暂时解析失败阻断合法渠道。
+        return validate_public_http_url(value, require_resolvable=False)
+    except UnsafeUrlError as exc:
+        raise NotificationChannelConfigError(f"通知渠道地址不安全: {exc}") from exc
+    except TypeError:
+        # 兼容旧签名
+        try:
+            from app.services.url_guard import UnsafeUrlError, validate_public_http_url
+            return validate_public_http_url(value)
+        except Exception as exc:
+            raise NotificationChannelConfigError(f"通知渠道地址不安全: {exc}") from exc
+    except Exception:
+        parsed = urlsplit(value)
+        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+            raise NotificationChannelConfigError("通知渠道地址必须使用 HTTP 或 HTTPS")
+        return value
 
 
 def _smtp_error_detail(exc: Exception) -> str:

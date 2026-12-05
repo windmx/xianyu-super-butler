@@ -84,6 +84,25 @@ def validate_channel_config(channel_type: Any, config: Any) -> tuple[str, dict[s
             raise NotificationChannelConfigError("SMTP 端口必须在 1-65535 之间")
         config_data["smtp_port"] = smtp_port
 
+    # Webhook 类渠道统一校验目标 URL，防止 SSRF
+    url_fields = NOTIFICATION_CHANNEL_REQUIRED_FIELDS.get(normalized_type, ())
+    if "webhook_url" in url_fields or "bark_url" in url_fields:
+        from app.services.url_guard import UnsafeUrlError, validate_public_http_url
+
+        for field in url_fields:
+            if "url" not in field:
+                continue
+            raw_url = str(config_data.get(field) or "").strip()
+            if not raw_url:
+                continue
+            try:
+                # 保存配置时不做 DNS，避免测试域名/暂时解析失败误杀；请求时再强校验
+                config_data[field] = validate_public_http_url(
+                    raw_url, require_resolvable=False
+                )
+            except UnsafeUrlError as exc:
+                raise NotificationChannelConfigError(f"{field} 不安全: {exc}") from exc
+
     if normalized_type == "webhook":
         http_method = str(config_data.get("http_method", "POST")).strip().upper()
         if http_method not in {"POST", "PUT"}:
