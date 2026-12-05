@@ -342,7 +342,18 @@ class DeliveryBlockRuleService:
                         "extra_data": result.get("extra_data", {}),
                     }
         except Exception as exc:
-            logger.error(f"【{account_id}】发货拦截规则执行失败，按放行处理: {exc}")
+            # 规则引擎异常时改为拦截，避免风控失效后误发
+            logger.error(f"【{account_id}】发货拦截规则执行失败，按拦截处理: {exc}")
+            return {
+                "hit": True,
+                "rule_code": "rule_engine_error",
+                "rule_name": "规则引擎异常",
+                "reason": "发货拦截规则执行失败，已拦截",
+                "block_reason": "发货拦截规则执行失败，已拦截",
+                "auto_close_order": False,
+                "only_card_after_close": False,
+                "extra_data": {},
+            }
         return allowed
 
     def _evaluate_rule(

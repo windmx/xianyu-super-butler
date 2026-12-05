@@ -30,13 +30,19 @@ def _save_order(db_manager, cookie_id: str, parsed: Dict[str, Any]) -> bool:
     if not order_id:
         return False
 
-    return db_manager.insert_or_update_order(
+    # 解析失败时不要写入 unknown，避免覆盖已有正确状态
+    status_text = parsed.get("status_text")
+    order_status = normalize_order_status("", status_text) if status_text else None
+    if order_status == "unknown":
+        order_status = None
+
+    saved = db_manager.insert_or_update_order(
         order_id=order_id,
         item_id=parsed.get("item_id") or None,
         buyer_id=parsed.get("buyer_id") or None,
         quantity=str(parsed.get("buy_num") or 1),
         amount=parsed.get("amount") or None,
-        order_status=normalize_order_status("", parsed.get("status_text")),
+        order_status=order_status,
         cookie_id=cookie_id,
         created_at=parsed.get("created_at") or None,
         receiver_name=parsed.get("receiver_name") or None,

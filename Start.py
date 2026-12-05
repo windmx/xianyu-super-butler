@@ -167,7 +167,7 @@ def _check_and_install_playwright():
     
     # 检查是否安装了playwright模块
     try:
-        pass
+        import playwright  # noqa: F401
     except ImportError:
         print(f"{_WARN} Playwright模块未安装，跳过浏览器检查")
         return False
@@ -827,9 +827,25 @@ async def main():
     print("启动数据库自动备份任务...")
     asyncio.create_task(_db_backup_loop())
 
-    # 阻塞保持运行
+    # 阻塞保持运行；SIGTERM/SIGINT 时退出
     print("主程序启动完成，保持运行...")
-    await asyncio.Event().wait()
+    stop_event = asyncio.Event()
+
+    def _request_stop():
+        stop_event.set()
+
+    try:
+        loop = asyncio.get_running_loop()
+        for sig_name in ('SIGTERM', 'SIGINT'):
+            try:
+                import signal
+                loop.add_signal_handler(getattr(signal, sig_name), _request_stop)
+            except (NotImplementedError, AttributeError, RuntimeError):
+                pass
+    except Exception:
+        pass
+
+    await stop_event.wait()
 
 
 async def _db_backup_loop():

@@ -34,6 +34,9 @@ export interface AccountDetail {
   id: string;
   value?: string; // cookie value from backend
   cookie?: string; // alias for value
+  /** 后端可能只返回是否已配置 Cookie，而不回传明文 */
+  has_cookie?: boolean;
+  cookie_length?: number;
   enabled: boolean;
   auto_confirm: boolean;
   remark?: string;

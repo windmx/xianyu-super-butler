@@ -41,6 +41,8 @@ const OrderList: React.FC<{ isActive?: boolean }> = ({ isActive = true }) => {
   const [itemNames, setItemNames] = useState<Record<string, string>>({});
   const [filter, setFilter] = useState('all');
   const [searchText, setSearchText] = useState(''); // 搜索文本
+  // 防抖后的搜索词：避免每敲一键就触发多页拉取
+  const [debouncedSearchText, setDebouncedSearchText] = useState('');
   const [page, setPage] = useState(1);
   const [totalPages, setTotalPages] = useState(1);
   // 每页条数可调，订单量大时避免频繁翻页
@@ -87,13 +89,13 @@ const OrderList: React.FC<{ isActive?: boolean }> = ({ isActive = true }) => {
   const [rateAnonymous, setRateAnonymous] = useState(false);
   const [rateSubmitting, setRateSubmitting] = useState(false);
 
-  // 搜索过滤订单
-  const filterOrders = (ordersToFilter: Order[]): Order[] => {
-    if (!searchText.trim()) {
+  // 搜索过滤订单（用防抖后的词，与拉数保持一致）
+  const filterOrders = (ordersToFilter: Order[], query = debouncedSearchText): Order[] => {
+    if (!query.trim()) {
       return ordersToFilter;
     }
 
-    const searchLower = searchText.toLowerCase().trim();
+    const searchLower = query.toLowerCase().trim();
     return ordersToFilter.filter(order =>
       order.order_id?.toLowerCase().includes(searchLower) ||
       order.item_id?.toLowerCase().includes(searchLower) ||
@@ -106,6 +108,7 @@ const OrderList: React.FC<{ isActive?: boolean }> = ({ isActive = true }) => {
 
   const loadOrders = async (options?: { silent?: boolean }) => {
       const seq = ++loadSeq.current;
+      const searchQuery = debouncedSearchText;
       // 轮询刷新走静默模式，避免每 20 秒把整个列表闪成加载态
       if (!options?.silent) {
         setLoading(true);
@@ -114,7 +117,7 @@ const OrderList: React.FC<{ isActive?: boolean }> = ({ isActive = true }) => {
 
       try {
           // 如果有搜索文本，加载所有页的数据；否则只加载当前页
-          if (searchText.trim()) {
+          if (searchQuery.trim()) {
               // 搜索模式：循环加载，超过上限就停下来让用户缩小范围
               let allOrdersData: Order[] = [];
               let currentPage = 1;
@@ -133,14 +136,14 @@ const OrderList: React.FC<{ isActive?: boolean }> = ({ isActive = true }) => {
               }
 
               setAllOrders(allOrdersData);
-              setOrders(filterOrders(allOrdersData));
+              setOrders(filterOrders(allOrdersData, searchQuery));
               setTotalPages(1); // 搜索时不分页
           } else {
               // 普通模式：只加载当前页
               const res = await getOrders(accountFilter || undefined, filter, page, pageSize);
               if (seq !== loadSeq.current) return;
               setAllOrders(res.data);
-              setOrders(filterOrders(res.data));
+              setOrders(filterOrders(res.data, searchQuery));
               setTotalPages(res.total_pages);
               // 标签计数取后端的全量统计，当前页数据不足以代表全部订单
               if (res.status_counts) setStatusCounts(res.status_counts);
@@ -159,10 +162,15 @@ const OrderList: React.FC<{ isActive?: boolean }> = ({ isActive = true }) => {
       }
   };
 
+  useEffect(() => {
+    const timer = window.setTimeout(() => setDebouncedSearchText(searchText), 400);
+    return () => window.clearTimeout(timer);
+  }, [searchText]);
+
   // 当订单数据改变时，重新过滤订单
   useEffect(() => {
     setOrders(filterOrders(allOrders));
-  }, [allOrders, searchText]);
+  }, [allOrders, debouncedSearchText]);
 
   // 从订单的 item_id 查找对应的商品名称（通过标题匹配）
   const getItemNameById = (orderId: string, orderItemTitle?: string): string => {
@@ -283,11 +291,20 @@ const OrderList: React.FC<{ isActive?: boolean }> = ({ isActive = true }) => {
   // 只在筛选变化时加载会让列表停在「未知商品 / unknown_user」这类刚建单时的快照。
   useEffect(() => {
     if (!isActive) return undefined;
-    const timer = setInterval(() => {
+    const tick = () => {
+      if (typeof document !== 'undefined' && document.hidden) return;
       loadOrders({ silent: true });
-    }, 20000);
-    return () => clearInterval(timer);
-  }, [isActive, filter, page, pageSize, searchText, accountFilter]);
+    };
+    const timer = setInterval(tick, 20000);
+    const onVisibility = () => {
+      if (!document.hidden) loadOrders({ silent: true });
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [isActive, filter, page, pageSize, debouncedSearchText, accountFilter]);
 
   useEffect(() => {
     if (!isActive) return;
@@ -300,7 +317,7 @@ const OrderList: React.FC<{ isActive?: boolean }> = ({ isActive = true }) => {
     }).catch((e) => {
       console.error('加载商品列表失败:', e);
     });
-  }, [isActive, filter, page, pageSize, searchText, accountFilter]);
+  }, [isActive, filter, page, pageSize, debouncedSearchText, accountFilter]);
 
   const handleSync = async () => {
       setLoading(true);
@@ -393,8 +410,13 @@ const OrderList: React.FC<{ isActive?: boolean }> = ({ isActive = true }) => {
       if (editingOrder.buyer_id !== undefined) {
         updateData.buyer_id = editingOrder.buyer_id;
       }
-      if (editingOrder.amount !== undefined) {
-        updateData.amount = editingOrder.amount;
+      if (editingOrder.amount !== undefined && String(editingOrder.amount).trim() !== '') {
+        const amountNum = Number(editingOrder.amount);
+        if (!Number.isFinite(amountNum)) {
+          notify('实付金额无效，请输入有效数字', 'error');
+          return;
+        }
+        updateData.amount = amountNum;
       }
       if (editingOrder.receiver_name !== undefined) {
         updateData.receiver_name = editingOrder.receiver_name;
@@ -521,11 +543,11 @@ const OrderList: React.FC<{ isActive?: boolean }> = ({ isActive = true }) => {
 
   // 计数一律取后端的全量统计；搜索模式下已加载全部数据，可直接本地统计
   const countOf = (status: OrderStatus) =>
-    searchText.trim()
+    debouncedSearchText.trim()
       ? allOrders.filter(order => order.status === status).length
       : (statusCounts[status] ?? 0);
 
-  const totalCount = searchText.trim() ? allOrders.length : (statusCounts.all ?? 0);
+  const totalCount = debouncedSearchText.trim() ? allOrders.length : (statusCounts.all ?? 0);
   const pendingCount = countOf('pending_ship');
   const shippedCount = countOf('shipped');
   const cancelledCount = countOf('cancelled');
@@ -1230,9 +1252,10 @@ const OrderList: React.FC<{ isActive?: boolean }> = ({ isActive = true }) => {
                 <div>
                   <label className="block text-sm font-bold text-gray-700 mb-2">实付金额</label>
                   <input
-                    type="number"
-                    value={editingOrder.amount}
-                    onChange={(e) => setEditingOrder({ ...editingOrder, amount: parseFloat(e.target.value) })}
+                    type="text"
+                    inputMode="decimal"
+                    value={editingOrder.amount ?? ''}
+                    onChange={(e) => setEditingOrder({ ...editingOrder, amount: e.target.value })}
                     className="ios-input w-full rounded-md px-3 py-2.5"
                   />
                 </div>

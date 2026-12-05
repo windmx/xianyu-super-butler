@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "node -e \"console.error('Standalone frontend server is disabled. Run python Start.py from the project root.'); process.exit(1)\"",
     "build": "node scripts/clean-build-output.mjs && vite build",
+    "typecheck": "tsc --noEmit",
     "preview": "node -e \"console.error('Standalone frontend preview is disabled. Open http://localhost:8080/ after running python Start.py.'); process.exit(1)\""
   },
   "dependencies": {

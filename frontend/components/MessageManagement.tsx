@@ -362,18 +362,23 @@ const MessageManagement: React.FC<MessageManagementProps> = ({ isActive = true }
   };
 
   const loadMessages = async (silent = false) => {
-    if (!activeAccountId || !activeCid) {
+    const cid = activeCid;
+    const accountId = activeAccountId;
+    if (!accountId || !cid) {
       setMessages([]);
       return;
     }
     if (!silent) setMessagesLoading(true);
     try {
-      const result = await getChatMessages(activeAccountId, activeCid);
+      const result = await getChatMessages(accountId, cid);
+      // 切会话后忽略过期响应，避免旧聊天盖住当前会话
+      if (activeCidRef.current !== cid) return;
       setMessages(result.messages || []);
     } catch (error) {
+      if (activeCidRef.current !== cid) return;
       if (!silent) notify(`加载聊天记录失败：${(error as Error).message}`, 'error');
     } finally {
-      if (!silent) setMessagesLoading(false);
+      if (!silent && activeCidRef.current === cid) setMessagesLoading(false);
     }
   };
 

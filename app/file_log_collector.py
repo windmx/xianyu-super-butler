@@ -81,6 +81,9 @@ class FileLogCollector:
                 if os.path.exists(self.log_file):
                     # 获取文件大小
                     file_size = os.path.getsize(self.log_file)
+                    # 日志轮转后文件变小，从头开始读
+                    if file_size < self.last_position:
+                        self.last_position = 0
                     
                     if file_size > self.last_position:
                         # 读取新增内容

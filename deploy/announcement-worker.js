@@ -114,11 +114,53 @@ async function readConfig(env) {
 /**
  * 纵深防御：Access 已在边缘拦截，这里再确认请求确实经过了 Access。
  * 只要 Access 策略被误删或路径没覆盖到，这一层就会兜住。
+ *
+ * 说明：Worker 无额外依赖时无法做完整 JWT 密码学校验；因此要求：
+ *   1) Cloudflare Access 必须保持启用（边缘拦截是主防线）；
+ *   2) 存在 Cf-Access-Jwt-Assertion，且为三段式 JWT（header.payload.signature）；
+ *   3) payload Base64URL 可解析且非空；
+ *   4) 若配置了 CF_ACCESS_AUD，payload.aud 需匹配（字符串或数组包含）；
+ *   5) 优先校验 Cf-Access-Authenticated-User-Email 存在（Access 注入的登录身份）。
+ * 公开 GET /announcement.json 不走此函数。
  */
-function assertAccess(request) {
+function assertAccess(request, env = {}) {
   const jwt = request.headers.get('Cf-Access-Jwt-Assertion');
   if (!jwt) {
     throw new Error('未经 Cloudflare Access 授权');
+  }
+
+  const parts = jwt.split('.');
+  if (parts.length !== 3 || !parts[0] || !parts[1] || !parts[2]) {
+    throw new Error('Access JWT 格式无效');
+  }
+
+  let payload;
+  try {
+    const normalized = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    const pad = normalized.length % 4 === 0 ? '' : '='.repeat(4 - (normalized.length % 4));
+    payload = JSON.parse(atob(normalized + pad));
+  } catch {
+    throw new Error('Access JWT payload 无法解析');
+  }
+
+  if (!payload || typeof payload !== 'object' || Object.keys(payload).length === 0) {
+    throw new Error('Access JWT payload 为空');
+  }
+
+  const expectedAud = env.CF_ACCESS_AUD || env.CF_ACCESS_TEAM_AUD;
+  if (expectedAud) {
+    const aud = payload.aud;
+    const ok = Array.isArray(aud)
+      ? aud.includes(expectedAud)
+      : aud === expectedAud;
+    if (!ok) {
+      throw new Error('Access JWT audience 不匹配');
+    }
+  }
+
+  const email = request.headers.get('Cf-Access-Authenticated-User-Email');
+  if (!email || !String(email).trim()) {
+    throw new Error('缺少 Access 登录邮箱头');
   }
 }
 
@@ -271,7 +313,7 @@ export default {
     // ---- 管理界面 ----
     if (path === '/admin') {
       try {
-        assertAccess(request);
+        assertAccess(request, env);
       } catch (e) {
         return json({ error: e.message }, 403);
       }
@@ -288,7 +330,7 @@ export default {
     // ---- 配置读写 ----
     if (path === '/api/config') {
       try {
-        assertAccess(request);
+        assertAccess(request, env);
       } catch (e) {
         return json({ error: e.message }, 403);
       }

@@ -1,5 +1,7 @@
 import sqlite3
 import os
+import re
+import secrets
 import threading
 import time
 import json
@@ -70,11 +72,63 @@ class DBManager:
         logger.info(f"SQL日志已启用，日志级别: {self.sql_log_level}")
 
         self.init_db()
+
+    def _configure_connection(self, conn: sqlite3.Connection) -> None:
+        """配置 SQLite 连接：WAL + busy_timeout。不启用 foreign_keys=ON（会改变既有删除顺序）。"""
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA busy_timeout=5000")
+        except Exception as e:
+            logger.warning(f"配置数据库连接失败: {e}")
+
+    def _rotate_legacy_api_secret(self, cursor) -> None:
+        """把空/遗留默认 API 秘钥轮换为随机值。"""
+        legacy_values = {
+            "",
+            "xianyu_qq_reply_2024",
+            "xianyu_api_secret_2024",
+        }
+        try:
+            cursor.execute(
+                "SELECT value FROM system_settings WHERE key = ?",
+                ("qq_reply_secret_key",),
+            )
+            row = cursor.fetchone()
+            current = (row[0] if row else "") or ""
+            if current.strip() in legacy_values:
+                new_secret = secrets.token_urlsafe(32)
+                cursor.execute(
+                    """
+                    INSERT INTO system_settings (key, value, description, updated_at)
+                    VALUES (?, ?, ?, CURRENT_TIMESTAMP)
+                    ON CONFLICT(key) DO UPDATE SET
+                        value = excluded.value,
+                        updated_at = CURRENT_TIMESTAMP
+                    """,
+                    ("qq_reply_secret_key", new_secret, "QQ回复消息API秘钥"),
+                )
+                logger.warning("已轮换遗留/空的 qq_reply_secret_key 为随机秘钥")
+        except Exception as e:
+            logger.error(f"轮换 API 秘钥失败: {e}")
+
+    def _ensure_user_security_columns(self, cursor) -> None:
+        """确保 users 表具备 is_admin / must_change_password 列。"""
+        cursor.execute("PRAGMA table_info(users)")
+        columns = {row[1] for row in cursor.fetchall()}
+        if "is_admin" not in columns:
+            cursor.execute("ALTER TABLE users ADD COLUMN is_admin INTEGER DEFAULT 0")
+            logger.info("为 users 表添加 is_admin 列")
+        if "must_change_password" not in columns:
+            cursor.execute(
+                "ALTER TABLE users ADD COLUMN must_change_password INTEGER DEFAULT 0"
+            )
+            logger.info("为 users 表添加 must_change_password 列")
     
     def init_db(self):
         """初始化数据库表结构"""
         try:
             self.conn = sqlite3.connect(self.db_path, check_same_thread=False)
+            self._configure_connection(self.conn)
             cursor = self.conn.cursor()
             
             # 创建用户表
@@ -913,10 +967,11 @@ class DBManager:
             ON message_filters(cookie_id, filter_type, enabled)
             ''')
 
-            # 人工客服的常用话术库。不绑定账号，全局共享，按分类和排序展示。
+            # 人工客服的常用话术库。按 user_id 隔离，按分类和排序展示。
             cursor.execute('''
             CREATE TABLE IF NOT EXISTS chat_quick_phrases (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER,
                 category TEXT DEFAULT '默认',
                 title TEXT NOT NULL,
                 content TEXT NOT NULL,
@@ -1013,17 +1068,32 @@ class DBManager:
             ('smtp_from', '', '发件人显示名（留空则使用用户名）'),
             ('smtp_use_tls', 'true', '是否启用TLS'),
             ('smtp_use_ssl', 'false', '是否启用SSL'),
-            ('qq_reply_secret_key', 'xianyu_qq_reply_2024', 'QQ回复消息API秘钥'),
+            ('qq_reply_secret_key', '', 'QQ回复消息API秘钥'),
             ('item_sync_enabled', 'true', '是否启用定时自动同步商品'),
             ('item_sync_interval', '600', '商品同步间隔时间（秒）'),
             ('item_sync_max_pages', '5', '每次最多同步的页数')
             ''')
+            self._rotate_legacy_api_secret(cursor)
 
             # 检查并升级数据库
             self.check_and_upgrade_db(cursor)
 
             # 执行数据库迁移
             self._migrate_database(cursor)
+
+            # 发货幂等记录表
+            cursor.execute('''
+            CREATE TABLE IF NOT EXISTS delivery_records (
+              order_id TEXT PRIMARY KEY,
+              cookie_id TEXT,
+              status TEXT NOT NULL,
+              contents TEXT,
+              updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            ''')
+            cursor.execute(
+                "UPDATE delivery_records SET status='manual' WHERE status='claimed'"
+            )
 
             self.conn.commit()
             logger.info("数据库初始化完成")
@@ -1319,6 +1389,8 @@ class DBManager:
         """更新admin用户ID"""
         try:
             logger.info("开始更新admin用户ID...")
+            self._ensure_user_security_columns(cursor)
+
             # 创建默认admin用户（只在首次初始化时创建）
             cursor.execute('SELECT COUNT(*) FROM users WHERE username = ?', ('admin',))
             admin_exists = cursor.fetchone()[0] > 0
@@ -1329,20 +1401,46 @@ class DBManager:
                 # 结果是部署方以为自己设了强密码，实际登录的还是默认密码。
                 initial_password = (os.getenv('ADMIN_PASSWORD') or '').strip() or 'admin123'
                 default_password_hash = hash_password(initial_password)
+                must_change = 1 if initial_password == 'admin123' else 0
                 cursor.execute('''
-                INSERT INTO users (username, email, password_hash) VALUES
-                ('admin', 'admin@localhost', ?)
-                ''', (default_password_hash,))
+                INSERT INTO users (username, email, password_hash, is_admin, must_change_password) VALUES
+                ('admin', 'admin@localhost', ?, 1, ?)
+                ''', (default_password_hash, must_change))
                 if initial_password == 'admin123':
                     logger.warning("创建默认 admin 用户，密码为默认的 admin123，请登录后立即修改")
                 else:
                     logger.info("创建 admin 用户，密码取自 ADMIN_PASSWORD 环境变量")
 
             # 获取admin用户ID，用于历史数据绑定
-            self._execute_sql(cursor, "SELECT id FROM users WHERE username = 'admin'")
+            self._execute_sql(cursor, "SELECT id, password_hash FROM users WHERE username = 'admin'")
             admin_user = cursor.fetchone()
             if admin_user:
                 admin_user_id = admin_user[0]
+                admin_password_hash = admin_user[1]
+
+                # 标记 admin 并按当前密码是否仍为默认值设置强制改密
+                cursor.execute(
+                    "UPDATE users SET is_admin = 1 WHERE username = 'admin'"
+                )
+                must_change = 1 if verify_password('admin123', admin_password_hash) else 0
+                cursor.execute(
+                    "UPDATE users SET must_change_password = ? WHERE username = 'admin'",
+                    (must_change,),
+                )
+
+                # chat_quick_phrases.user_id 回填
+                try:
+                    self._execute_sql(cursor, "SELECT user_id FROM chat_quick_phrases LIMIT 1")
+                except sqlite3.OperationalError:
+                    self._execute_sql(
+                        cursor, "ALTER TABLE chat_quick_phrases ADD COLUMN user_id INTEGER"
+                    )
+                    logger.info("为 chat_quick_phrases 表添加 user_id 列")
+                self._execute_sql(
+                    cursor,
+                    "UPDATE chat_quick_phrases SET user_id = ? WHERE user_id IS NULL",
+                    (admin_user_id,),
+                )
 
                 # 将历史cookies数据绑定到admin用户（如果user_id列不存在）
                 try:
@@ -2110,6 +2208,7 @@ class DBManager:
         """获取数据库连接，如果已关闭则重新连接"""
         if self.conn is None:
             self.conn = sqlite3.connect(self.db_path, check_same_thread=False)
+            self._configure_connection(self.conn)
         return self.conn
 
     def _log_sql(self, sql: str, params: tuple = None, operation: str = "EXECUTE"):
@@ -2181,22 +2280,29 @@ class DBManager:
             try:
                 cursor = self.conn.cursor()
 
-                # 如果没有提供user_id，尝试从现有记录获取，否则使用admin用户ID
-                if user_id is None:
-                    self._execute_sql(cursor, "SELECT user_id FROM cookies WHERE id = ?", (cookie_id,))
-                    existing = cursor.fetchone()
-                    if existing:
+                # SELECT 再 UPDATE/INSERT，避免 INSERT OR REPLACE 抹掉 password/remark/auto_confirm
+                self._execute_sql(cursor, "SELECT user_id FROM cookies WHERE id = ?", (cookie_id,))
+                existing = cursor.fetchone()
+
+                if existing:
+                    # 已存在：只更新 value；保留归属（除非显式传入 user_id）
+                    if user_id is None:
                         user_id = existing[0]
-                    else:
-                        # 获取admin用户ID作为默认值
+                    self._execute_sql(
+                        cursor,
+                        "UPDATE cookies SET value = ?, user_id = COALESCE(?, user_id) WHERE id = ?",
+                        (cookie_value, user_id, cookie_id),
+                    )
+                else:
+                    if user_id is None:
                         self._execute_sql(cursor, "SELECT id FROM users WHERE username = 'admin'")
                         admin_user = cursor.fetchone()
                         user_id = admin_user[0] if admin_user else 1
-
-                self._execute_sql(cursor,
-                    "INSERT OR REPLACE INTO cookies (id, value, user_id) VALUES (?, ?, ?)",
-                    (cookie_id, cookie_value, user_id)
-                )
+                    self._execute_sql(
+                        cursor,
+                        "INSERT INTO cookies (id, value, user_id) VALUES (?, ?, ?)",
+                        (cookie_id, cookie_value, user_id),
+                    )
 
                 self.conn.commit()
                 logger.info(f"Cookie保存成功: {cookie_id} (用户ID: {user_id})")
@@ -2458,8 +2564,9 @@ class DBManager:
                 cursor = self.conn.cursor()
                 
                 # 检查记录是否存在
-                self._execute_sql(cursor, "SELECT id FROM cookies WHERE id = ?", (cookie_id,))
-                exists = cursor.fetchone() is not None
+                self._execute_sql(cursor, "SELECT id, user_id FROM cookies WHERE id = ?", (cookie_id,))
+                existing_row = cursor.fetchone()
+                exists = existing_row is not None
                 
                 if not exists:
                     # 记录不存在，需要创建新记录
@@ -2500,6 +2607,19 @@ class DBManager:
                     logger.info(f"创建新账号 {cookie_id} 并保存信息成功: {insert_fields}")
                     return True
                 else:
+                    # 记录存在：若传入 user_id，必须与归属一致，否则拒绝更新
+                    if user_id is not None:
+                        owner_id = existing_row[1]
+                        try:
+                            same_owner = owner_id is not None and int(owner_id) == int(user_id)
+                        except (TypeError, ValueError):
+                            same_owner = False
+                        if not same_owner:
+                            logger.warning(
+                                f"拒绝更新账号 {cookie_id}：归属用户 {owner_id} 与请求用户 {user_id} 不一致"
+                            )
+                            return False
+
                     # 记录存在，执行更新
                     # 构建动态SQL更新语句
                     update_fields = []
@@ -4161,6 +4281,18 @@ class DBManager:
                     if not rows:
                         continue
 
+                    # 仅允许真实表列，且列名必须是合法标识符，防止注入
+                    cursor.execute(f"PRAGMA table_info({table_name})")
+                    real_columns = {row[1] for row in cursor.fetchall()}
+                    safe_columns = []
+                    for col in columns:
+                        if not isinstance(col, str) or not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', col):
+                            raise ValueError(f"备份列名非法: {col!r}")
+                        if col not in real_columns:
+                            raise ValueError(f"备份列 {col!r} 不存在于表 {table_name}")
+                        safe_columns.append(col)
+                    columns = safe_columns
+
                     # 如果是用户级导入，需要确保cookies表的user_id正确
                     if user_id is not None and table_name == 'cookies':
                         # 更新所有导入的cookies的user_id
@@ -4272,7 +4404,8 @@ class DBManager:
             try:
                 cursor = self.conn.cursor()
                 cursor.execute('''
-                SELECT id, username, email, password_hash, is_active, created_at, updated_at
+                SELECT id, username, email, password_hash, is_active, created_at, updated_at,
+                       COALESCE(is_admin, 0), COALESCE(must_change_password, 0)
                 FROM users WHERE username = ?
                 ''', (username,))
 
@@ -4285,7 +4418,9 @@ class DBManager:
                         'password_hash': row[3],
                         'is_active': row[4],
                         'created_at': row[5],
-                        'updated_at': row[6]
+                        'updated_at': row[6],
+                        'is_admin': bool(row[7]),
+                        'must_change_password': bool(row[8]),
                     }
                 return None
             except Exception as e:
@@ -4298,7 +4433,8 @@ class DBManager:
             try:
                 cursor = self.conn.cursor()
                 cursor.execute('''
-                SELECT id, username, email, password_hash, is_active, created_at, updated_at
+                SELECT id, username, email, password_hash, is_active, created_at, updated_at,
+                       COALESCE(is_admin, 0), COALESCE(must_change_password, 0)
                 FROM users WHERE email = ?
                 ''', (email,))
 
@@ -4311,7 +4447,9 @@ class DBManager:
                         'password_hash': row[3],
                         'is_active': row[4],
                         'created_at': row[5],
-                        'updated_at': row[6]
+                        'updated_at': row[6],
+                        'is_admin': bool(row[7]),
+                        'must_change_password': bool(row[8]),
                     }
                 return None
             except Exception as e:
@@ -4376,11 +4514,13 @@ class DBManager:
             try:
                 cursor = self.conn.cursor()
                 password_hash = hash_password(new_password)
+                must_change = 1 if new_password == 'admin123' else 0
 
                 cursor.execute('''
-                UPDATE users SET password_hash = ?, updated_at = CURRENT_TIMESTAMP
+                UPDATE users SET password_hash = ?, must_change_password = ?,
+                                 updated_at = CURRENT_TIMESTAMP
                 WHERE username = ?
-                ''', (password_hash, username))
+                ''', (password_hash, must_change, username))
 
                 if cursor.rowcount > 0:
                     self.conn.commit()
@@ -5318,6 +5458,7 @@ class DBManager:
                         )
                         OR (
                             dr.cookie_id IS NULL AND dr.item_id IS NULL
+                            AND dr.user_id = (SELECT user_id FROM cookies WHERE id = ?)
                             AND (? LIKE '%' || dr.keyword || '%' OR dr.keyword LIKE '%' || ? || '%')
                         )
                       )
@@ -5327,7 +5468,7 @@ class DBManager:
                         cookie_id, item_id, cookie_id,
                         cookie_id, item_id,
                         cookie_id, search_text, search_text,
-                        search_text, search_text,
+                        cookie_id, search_text, search_text,
                     ),
                 )
                 rows = cursor.fetchall()
@@ -7345,7 +7486,10 @@ class DBManager:
                 # 开始事务
                 cursor.execute('BEGIN TRANSACTION')
 
-                # 删除用户相关的所有数据
+                # 先取出 cookie ids，再删子表，最后删 cookies / user
+                cursor.execute('SELECT id FROM cookies WHERE user_id = ?', (user_id,))
+                cookie_ids = [row[0] for row in cursor.fetchall()]
+
                 # 1. 删除用户设置
                 cursor.execute('DELETE FROM user_settings WHERE user_id = ?', (user_id,))
 
@@ -7358,22 +7502,37 @@ class DBManager:
                 # 4. 删除用户的通知渠道
                 cursor.execute('DELETE FROM notification_channels WHERE user_id = ?', (user_id,))
 
-                # 5. 删除用户的Cookie
-                cursor.execute('DELETE FROM cookies WHERE user_id = ?', (user_id,))
+                if cookie_ids:
+                    placeholders = ','.join('?' for _ in cookie_ids)
+                    child_tables = (
+                        'keywords',
+                        'default_replies',
+                        'ai_reply_settings',
+                        'message_notifications',
+                        'default_reply_records',
+                        'message_filters',
+                        'orders',
+                        'item_info',
+                        'cookie_status',
+                    )
+                    for table in child_tables:
+                        try:
+                            cursor.execute(
+                                f'DELETE FROM {table} WHERE cookie_id IN ({placeholders})',
+                                cookie_ids,
+                            )
+                        except sqlite3.OperationalError as e:
+                            # 部分表可能不存在于旧库
+                            logger.debug(f"删除 {table} 时跳过: {e}")
 
-                # 6. 删除用户的关键字
-                cursor.execute('DELETE FROM keywords WHERE cookie_id IN (SELECT id FROM cookies WHERE user_id = ?)', (user_id,))
+                    cursor.execute(
+                        f'DELETE FROM cookies WHERE id IN ({placeholders})',
+                        cookie_ids,
+                    )
+                else:
+                    cursor.execute('DELETE FROM cookies WHERE user_id = ?', (user_id,))
 
-                # 7. 删除用户的默认回复
-                cursor.execute('DELETE FROM default_replies WHERE cookie_id IN (SELECT id FROM cookies WHERE user_id = ?)', (user_id,))
-
-                # 8. 删除用户的AI回复设置
-                cursor.execute('DELETE FROM ai_reply_settings WHERE cookie_id IN (SELECT id FROM cookies WHERE user_id = ?)', (user_id,))
-
-                # 9. 删除用户的消息通知
-                cursor.execute('DELETE FROM message_notifications WHERE cookie_id IN (SELECT id FROM cookies WHERE user_id = ?)', (user_id,))
-
-                # 10. 最后删除用户本身
+                # 最后删除用户本身
                 cursor.execute('DELETE FROM users WHERE id = ?', (user_id,))
 
                 # 提交事务
@@ -7446,6 +7605,12 @@ class DBManager:
 
                 if existing:
                     # 更新现有订单
+                    # unknown 状态不覆盖已有状态；system_shipped=False 不回写（只允许 0→1）
+                    if order_status == 'unknown':
+                        order_status = None
+                    if system_shipped is False:
+                        system_shipped = None
+
                     update_fields = []
                     update_values = []
 
@@ -7593,7 +7758,7 @@ class DBManager:
                 cursor.execute('''
                 SELECT order_id, item_id, buyer_id, spec_name, spec_value,
                        quantity, amount, order_status, cookie_id, is_bargain, created_at, updated_at, version, chat_id,
-                       seller_note
+                       seller_note, system_shipped
                 FROM orders WHERE order_id = ?
                 ''', (order_id,))
 
@@ -7616,7 +7781,8 @@ class DBManager:
                         'updated_at': row[11],
                         'version': row[12] if len(row) > 12 else 1,  # 默认版本为1
                         'chat_id': row[13] if len(row) > 13 else '',
-                        'seller_note': row[14] or '' if len(row) > 14 else ''
+                        'seller_note': row[14] or '' if len(row) > 14 else '',
+                        'system_shipped': bool(row[15]) if len(row) > 15 and row[15] is not None else False,
                     }
                 return None
 
@@ -8668,19 +8834,21 @@ class DBManager:
 
     # ------------------------- 快捷短语 -------------------------
 
-    def get_quick_phrases(self, include_disabled: bool = False) -> List[Dict[str, Any]]:
-        """获取快捷短语，按分类和排序返回。"""
+    def get_quick_phrases(self, include_disabled: bool = False, user_id: int = None) -> List[Dict[str, Any]]:
+        """获取快捷短语，按分类和排序返回。必须按 user_id 隔离。"""
+        if user_id is None:
+            return []
         with self.lock:
             try:
                 cursor = self.conn.cursor()
-                where = "" if include_disabled else "WHERE enabled = 1"
+                where = "WHERE user_id = ?" if include_disabled else "WHERE user_id = ? AND enabled = 1"
                 cursor.execute(f'''
                     SELECT id, category, title, content, sort_order, enabled, use_count,
-                           created_at, updated_at
+                           created_at, updated_at, user_id
                     FROM chat_quick_phrases
                     {where}
                     ORDER BY category, sort_order, id
-                ''')
+                ''', (user_id,))
                 return [{
                     'id': row[0],
                     'category': row[1],
@@ -8691,21 +8859,24 @@ class DBManager:
                     'use_count': row[6],
                     'created_at': row[7],
                     'updated_at': row[8],
+                    'user_id': row[9],
                 } for row in cursor.fetchall()]
             except Exception as e:
                 logger.error(f"获取快捷短语失败: {e}")
                 return []
 
     def create_quick_phrase(self, title: str, content: str, category: str = '默认',
-                            sort_order: int = 0) -> Optional[int]:
+                            sort_order: int = 0, user_id: int = None) -> Optional[int]:
         """新增快捷短语，返回新记录 ID。"""
+        if user_id is None:
+            return None
         with self.lock:
             try:
                 cursor = self.conn.cursor()
                 cursor.execute('''
-                    INSERT INTO chat_quick_phrases (category, title, content, sort_order)
-                    VALUES (?, ?, ?, ?)
-                ''', (category or '默认', title, content, sort_order))
+                    INSERT INTO chat_quick_phrases (user_id, category, title, content, sort_order)
+                    VALUES (?, ?, ?, ?, ?)
+                ''', (user_id, category or '默认', title, content, sort_order))
                 self.conn.commit()
                 return cursor.lastrowid
             except Exception as e:
@@ -8713,8 +8884,10 @@ class DBManager:
                 self.conn.rollback()
                 return None
 
-    def update_quick_phrase(self, phrase_id: int, **fields) -> bool:
+    def update_quick_phrase(self, phrase_id: int, user_id: int = None, **fields) -> bool:
         """更新快捷短语，只写入显式传入的字段。"""
+        if user_id is None:
+            return False
         allowed = ('category', 'title', 'content', 'sort_order', 'enabled')
         updates = []
         values = []
@@ -8731,9 +8904,9 @@ class DBManager:
             try:
                 cursor = self.conn.cursor()
                 updates.append("updated_at = CURRENT_TIMESTAMP")
-                values.append(phrase_id)
+                values.extend([phrase_id, user_id])
                 cursor.execute(
-                    f"UPDATE chat_quick_phrases SET {', '.join(updates)} WHERE id = ?",
+                    f"UPDATE chat_quick_phrases SET {', '.join(updates)} WHERE id = ? AND user_id = ?",
                     values,
                 )
                 self.conn.commit()
@@ -8743,11 +8916,16 @@ class DBManager:
                 self.conn.rollback()
                 return False
 
-    def delete_quick_phrase(self, phrase_id: int) -> bool:
+    def delete_quick_phrase(self, phrase_id: int, user_id: int = None) -> bool:
+        if user_id is None:
+            return False
         with self.lock:
             try:
                 cursor = self.conn.cursor()
-                cursor.execute("DELETE FROM chat_quick_phrases WHERE id = ?", (phrase_id,))
+                cursor.execute(
+                    "DELETE FROM chat_quick_phrases WHERE id = ? AND user_id = ?",
+                    (phrase_id, user_id),
+                )
                 self.conn.commit()
                 return cursor.rowcount > 0
             except Exception as e:
@@ -8755,19 +8933,124 @@ class DBManager:
                 self.conn.rollback()
                 return False
 
-    def increment_quick_phrase_usage(self, phrase_id: int) -> bool:
+    def increment_quick_phrase_usage(self, phrase_id: int, user_id: int = None) -> bool:
         """记录使用次数，便于把高频短语排在前面。"""
+        if user_id is None:
+            return False
         with self.lock:
             try:
                 cursor = self.conn.cursor()
                 cursor.execute(
-                    "UPDATE chat_quick_phrases SET use_count = use_count + 1 WHERE id = ?",
-                    (phrase_id,),
+                    "UPDATE chat_quick_phrases SET use_count = use_count + 1 WHERE id = ? AND user_id = ?",
+                    (phrase_id, user_id),
                 )
                 self.conn.commit()
                 return cursor.rowcount > 0
             except Exception as e:
                 logger.error(f"更新快捷短语使用次数失败: {e}")
+                self.conn.rollback()
+                return False
+
+    def get_delivery_record(self, order_id: str) -> Optional[Dict[str, Any]]:
+        """获取发货幂等记录。"""
+        with self.lock:
+            try:
+                cursor = self.conn.cursor()
+                cursor.execute(
+                    """
+                    SELECT order_id, cookie_id, status, contents, updated_at
+                    FROM delivery_records WHERE order_id = ?
+                    """,
+                    (order_id,),
+                )
+                row = cursor.fetchone()
+                if not row:
+                    return None
+                contents = row[3]
+                if contents:
+                    try:
+                        contents = json.loads(contents)
+                    except (json.JSONDecodeError, TypeError):
+                        pass
+                return {
+                    'order_id': row[0],
+                    'cookie_id': row[1],
+                    'status': row[2],
+                    'contents': contents,
+                    'updated_at': row[4],
+                }
+            except Exception as e:
+                logger.error(f"获取发货记录失败: {order_id} - {e}")
+                return None
+
+    def claim_order_delivery(self, order_id: str, cookie_id: str = None) -> str:
+        """尝试认领发货。已有记录则 skip，否则插入 claimed 并返回 proceed。"""
+        with self.lock:
+            try:
+                cursor = self.conn.cursor()
+                cursor.execute(
+                    "SELECT status FROM delivery_records WHERE order_id = ?",
+                    (order_id,),
+                )
+                existing = cursor.fetchone()
+                if existing:
+                    return 'skip'
+                cursor.execute(
+                    """
+                    INSERT INTO delivery_records (order_id, cookie_id, status, updated_at)
+                    VALUES (?, ?, 'claimed', CURRENT_TIMESTAMP)
+                    """,
+                    (order_id, cookie_id),
+                )
+                self.conn.commit()
+                return 'proceed'
+            except sqlite3.IntegrityError:
+                self.conn.rollback()
+                return 'skip'
+            except Exception as e:
+                logger.error(f"认领发货失败: {order_id} - {e}")
+                self.conn.rollback()
+                return 'skip'
+
+    def release_order_delivery(self, order_id: str) -> bool:
+        """释放仍处于 claimed 状态的发货认领。"""
+        with self.lock:
+            try:
+                cursor = self.conn.cursor()
+                cursor.execute(
+                    "DELETE FROM delivery_records WHERE order_id = ? AND status = 'claimed'",
+                    (order_id,),
+                )
+                self.conn.commit()
+                return cursor.rowcount > 0
+            except Exception as e:
+                logger.error(f"释放发货认领失败: {order_id} - {e}")
+                self.conn.rollback()
+                return False
+
+    def finish_order_delivery(self, order_id: str, status: str, contents=None) -> bool:
+        """完成发货记录（sent/manual 等），可附带 JSON contents。"""
+        with self.lock:
+            try:
+                cursor = self.conn.cursor()
+                contents_json = None
+                if contents is not None:
+                    contents_json = contents if isinstance(contents, str) else json.dumps(contents, ensure_ascii=False)
+                cursor.execute(
+                    """
+                    INSERT INTO delivery_records (order_id, status, contents, updated_at)
+                    VALUES (?, ?, ?, CURRENT_TIMESTAMP)
+                    ON CONFLICT(order_id) DO UPDATE SET
+                        status = excluded.status,
+                        contents = COALESCE(excluded.contents, delivery_records.contents),
+                        updated_at = CURRENT_TIMESTAMP
+                    """,
+                    (order_id, status, contents_json),
+                )
+                self.conn.commit()
+                return True
+            except Exception as e:
+                logger.error(f"完成发货记录失败: {order_id} - {e}")
                 self.conn.rollback()
                 return False
 

@@ -36,10 +36,12 @@ from app.services.notification_test import (
     NotificationTestService,
     notification_test_rate_limiter,
 )
+from app.access import require_owned_cookie
 from app.routers.delivery_block import create_delivery_block_router
 from app.routers.logistics_quote import create_logistics_quote_router
 from app.routers.logistics_agent import create_logistics_agent_router
 from app.routers.ai_knowledge import create_ai_knowledge_router
+from app.services.url_guard import UnsafeUrlError, validate_public_http_url
 from utils.qr_login import qr_login_manager
 from utils.xianyu_utils import trans_cookies
 from utils.image_utils import image_manager
@@ -91,10 +93,20 @@ security = HTTPBearer(auto_error=False)
 qr_check_locks = defaultdict(lambda: asyncio.Lock())
 qr_check_processed = {}  # 记录已处理的session: {session_id: {'processed': bool, 'timestamp': float}}
 qr_check_tasks = {}  # 保持后台任务引用，避免扫码后的Cookie准备阻塞状态查询
+qr_login_owners = {}  # {session_id: user_id} 扫码登录归属
 
 # 账号密码登录会话管理
 password_login_sessions = {}  # {session_id: {'account_id': str, 'account': str, 'password': str, 'show_browser': bool, 'status': str, 'verification_url': str, 'qr_code_url': str, 'slider_instance': object, 'task': asyncio.Task, 'timestamp': float}}
 password_login_locks = defaultdict(lambda: asyncio.Lock())
+
+# 强制改密期间仍可访问的路径
+PASSWORD_GATE_PATHS = {
+    '/change-password',
+    '/change-admin-password',
+    '/logout',
+    '/verify',
+    '/api/check-default-password',
+}
 
 # 不再需要单独的密码初始化，由数据库初始化时处理
 
@@ -170,6 +182,7 @@ class LoginResponse(BaseModel):
     user_id: Optional[int] = None
     username: Optional[str] = None
     is_admin: Optional[bool] = None
+    must_change_password: Optional[bool] = False
     # True 表示下一次登录必须携带图形验证码
     captcha_required: Optional[bool] = False
 
@@ -237,6 +250,30 @@ def generate_token() -> str:
     return secrets.token_urlsafe(32)
 
 
+def _user_is_admin(user: Dict[str, Any]) -> bool:
+    return bool(user.get('is_admin')) or user.get('username') == ADMIN_USERNAME
+
+
+def _remember_session(user: Dict[str, Any]) -> str:
+    """写入 SESSION_TOKENS 并返回 token。"""
+    token = generate_token()
+    SESSION_TOKENS[token] = {
+        'user_id': user['id'],
+        'username': user['username'],
+        'is_admin': _user_is_admin(user),
+        'must_change_password': bool(user.get('must_change_password')),
+        'timestamp': time.time(),
+    }
+    return token
+
+
+def _clear_password_gate(user_id: int) -> None:
+    """密码修改成功后清除会话中的强制改密标记。"""
+    for token_data in SESSION_TOKENS.values():
+        if token_data.get('user_id') == user_id:
+            token_data['must_change_password'] = False
+
+
 def verify_token(credentials: Optional[HTTPAuthorizationCredentials] = Depends(security)) -> Optional[Dict[str, Any]]:
     """验证token并返回用户信息"""
     if not credentials:
@@ -262,17 +299,23 @@ def verify_admin_token(credentials: Optional[HTTPAuthorizationCredentials] = Dep
     if not user_info:
         raise HTTPException(status_code=401, detail="未授权访问")
 
-    # 检查是否是管理员
-    if user_info['username'] != ADMIN_USERNAME:
+    if not _user_is_admin(user_info):
         raise HTTPException(status_code=403, detail="需要管理员权限")
 
     return user_info
 
 
-def require_auth(user_info: Optional[Dict[str, Any]] = Depends(verify_token)):
-    """需要认证的依赖，返回用户信息"""
+def require_auth(
+    request: Request,
+    user_info: Optional[Dict[str, Any]] = Depends(verify_token),
+):
+    """需要认证的依赖，返回用户信息；强制改密时限制可访问路径。"""
     if not user_info:
         raise HTTPException(status_code=401, detail="未授权访问")
+    if user_info.get('must_change_password'):
+        path = request.url.path
+        if path not in PASSWORD_GATE_PATHS:
+            raise HTTPException(status_code=403, detail="请先修改默认密码")
     return user_info
 
 
@@ -295,7 +338,7 @@ def get_user_log_prefix(user_info: Dict[str, Any] = None) -> str:
 
 def require_admin(current_user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
     """要求管理员权限"""
-    if current_user['username'] != 'admin':
+    if not _user_is_admin(current_user):
         raise HTTPException(status_code=403, detail="需要管理员权限")
     return current_user
 
@@ -351,6 +394,7 @@ class RequestModel(BaseModel):
     item_id: str
     send_message: str
     chat_id: str
+    api_key: Optional[str] = None
 
 
 class ResponseData(BaseModel):
@@ -595,17 +639,11 @@ async def login(request: LoginRequest):
             user = db_manager.get_user_by_username(request.username)
             if user:
                 login_failure_tracker.reset(fail_key)
-                # 生成token
-                token = generate_token()
-                SESSION_TOKENS[token] = {
-                    'user_id': user['id'],
-                    'username': user['username'],
-                    'is_admin': user.get('is_admin', False) or user['username'] == ADMIN_USERNAME,
-                    'timestamp': time.time()
-                }
+                token = _remember_session(user)
+                is_admin = _user_is_admin(user)
 
                 # 区分管理员和普通用户的日志
-                if user['username'] == ADMIN_USERNAME:
+                if is_admin:
                     logger.info(f"【{user['username']}#{user['id']}】登录成功（管理员）")
                 else:
                     logger.info(f"【{user['username']}#{user['id']}】登录成功")
@@ -616,7 +654,8 @@ async def login(request: LoginRequest):
                     message="登录成功",
                     user_id=user['id'],
                     username=user['username'],
-                    is_admin=(user['username'] == ADMIN_USERNAME)
+                    is_admin=is_admin,
+                    must_change_password=bool(user.get('must_change_password')),
                 )
 
         login_failure_tracker.record_failure(fail_key)
@@ -644,14 +683,7 @@ async def login(request: LoginRequest):
         user = db_manager.get_user_by_email(request.email)
         if user and db_manager.verify_user_password(user['username'], request.password):
             login_failure_tracker.reset(fail_key)
-            # 生成token
-            token = generate_token()
-            SESSION_TOKENS[token] = {
-                'user_id': user['id'],
-                'username': user['username'],
-                'is_admin': user.get('is_admin', False) or user['username'] == ADMIN_USERNAME,
-                'timestamp': time.time()
-            }
+            token = _remember_session(user)
 
             logger.info(f"【{user['username']}#{user['id']}】邮箱登录成功")
 
@@ -661,7 +693,8 @@ async def login(request: LoginRequest):
                 message="登录成功",
                 user_id=user['id'],
                 username=user['username'],
-                is_admin=(user['username'] == ADMIN_USERNAME)
+                is_admin=_user_is_admin(user),
+                must_change_password=bool(user.get('must_change_password')),
             )
 
         login_failure_tracker.record_failure(fail_key)
@@ -693,14 +726,7 @@ async def login(request: LoginRequest):
                 message="用户不存在"
             )
 
-        # 生成token
-        token = generate_token()
-        SESSION_TOKENS[token] = {
-            'user_id': user['id'],
-            'username': user['username'],
-            'is_admin': user.get('is_admin', False) or user['username'] == ADMIN_USERNAME,
-            'timestamp': time.time()
-        }
+        token = _remember_session(user)
 
         logger.info(f"【{user['username']}#{user['id']}】验证码登录成功")
 
@@ -710,7 +736,8 @@ async def login(request: LoginRequest):
             message="登录成功",
             user_id=user['id'],
             username=user['username'],
-            is_admin=(user['username'] == ADMIN_USERNAME)
+            is_admin=_user_is_admin(user),
+            must_change_password=bool(user.get('must_change_password')),
         )
 
     else:
@@ -728,7 +755,8 @@ async def verify(user_info: Optional[Dict[str, Any]] = Depends(verify_token)):
             "authenticated": True,
             "user_id": user_info['user_id'],
             "username": user_info['username'],
-            "is_admin": user_info['username'] == ADMIN_USERNAME
+            "is_admin": _user_is_admin(user_info),
+            "must_change_password": bool(user_info.get('must_change_password')),
         }
     return {"authenticated": False}
 
@@ -760,6 +788,7 @@ async def change_admin_password(request: ChangePasswordRequest, admin_user: Dict
         success = db_manager.update_user_password('admin', request.new_password)
 
         if success:
+            _clear_password_gate(admin_user['user_id'])
             logger.info(f"【admin#{admin_user['user_id']}】管理员密码修改成功")
             return {"success": True, "message": "密码修改成功"}
         else:
@@ -795,6 +824,7 @@ async def change_user_password(request: ChangePasswordRequest, current_user: Dic
         success = db_manager.update_user_password(username, request.new_password)
 
         if success:
+            _clear_password_gate(user_id)
             logger.info(f"【{username}#{user_id}】用户密码修改成功")
             return {"success": True, "message": "密码修改成功"}
         else:
@@ -848,20 +878,13 @@ async def check_default_password(current_user: Dict[str, Any] = Depends(get_curr
     from app.db_manager import db_manager
 
     try:
-        username = current_user.get('username')
-        is_admin = current_user.get('is_admin', False)
-        
-        logger.info(f"检查默认密码: username={username}, is_admin={is_admin}")
-        
-        # 只检查admin用户
-        if not is_admin or username != 'admin':
-            logger.info(f"非admin用户，跳过检查")
-            return {"using_default": False}
+        # 优先用会话标记；否则查库，不回显默认密码明文
+        if current_user.get('must_change_password'):
+            return {"using_default": True}
 
-        # 检查是否使用默认密码
-        using_default = db_manager.verify_user_password('admin', DEFAULT_ADMIN_PASSWORD)
-        logger.info(f"默认密码检查结果: {using_default}, DEFAULT_ADMIN_PASSWORD={DEFAULT_ADMIN_PASSWORD}")
-        
+        username = current_user.get('username')
+        user = db_manager.get_user_by_username(username) if username else None
+        using_default = bool(user and user.get('must_change_password'))
         return {"using_default": using_default}
 
     except Exception as e:
@@ -1281,10 +1304,6 @@ async def register(request: RegisterRequest):
 
 # ------------------------- 发送消息接口 -------------------------
 
-# 固定的API秘钥（生产环境中应该从配置文件或环境变量读取）
-# 注意：现在从系统设置中读取QQ回复消息秘钥
-API_SECRET_KEY = "xianyu_api_secret_2024"  # 保留作为后备
-
 class SendMessageRequest(BaseModel):
     api_key: str
     cookie_id: str
@@ -1305,21 +1324,16 @@ class ChatSendMessageRequest(BaseModel):
 
 
 def verify_api_key(api_key: str) -> bool:
-    """验证API秘钥"""
+    """验证API秘钥；未配置秘钥时一律拒绝。"""
     try:
-        # 从系统设置中获取QQ回复消息秘钥
         from app.db_manager import db_manager
         qq_secret_key = db_manager.get_system_setting('qq_reply_secret_key')
-
-        # 如果系统设置中没有配置，使用默认值
-        if not qq_secret_key:
-            qq_secret_key = API_SECRET_KEY
-
-        return api_key == qq_secret_key
+        if not qq_secret_key or not api_key:
+            return False
+        return secrets.compare_digest(str(api_key), str(qq_secret_key))
     except Exception as e:
         logger.error(f"验证API秘钥时发生异常: {e}")
-        # 异常情况下使用默认秘钥验证
-        return api_key == API_SECRET_KEY
+        return False
 
 
 def _get_owned_chat_account(cookie_id: str, current_user: Dict[str, Any]) -> str:
@@ -1701,9 +1715,9 @@ async def send_message_api(request: SendMessageRequest):
                 message="API秘钥不能为空"
             )
 
-        # 验证API秘钥
+        # 验证API秘钥（失败时不记录秘钥内容）
         if not verify_api_key(cleaned_api_key):
-            logger.warning(f"API秘钥验证失败: {cleaned_api_key}")
+            logger.warning("API秘钥验证失败")
             return SendMessageResponse(
                 success=False,
                 message="API秘钥验证失败"
@@ -1772,6 +1786,9 @@ async def send_message_api(request: SendMessageRequest):
 
 @app.post("/xianyu/reply", response_model=ResponseModel)
 async def xianyu_reply(req: RequestModel):
+    if not verify_api_key(req.api_key or ""):
+        raise HTTPException(status_code=401, detail="API秘钥验证失败")
+
     msg_template = match_reply(req.cookie_id, req.send_message)
     is_default_reply = False
 
@@ -1971,10 +1988,12 @@ def get_cookies_details(current_user: Dict[str, Any] = Depends(get_current_user)
         # 获取备注信息
         cookie_details = db_manager.get_cookie_details(cookie_id) or {}
         remark = cookie_details.get('remark', '')
+        raw_password = cookie_details.get('password', '') or cookie_details.get('login_password', '')
 
         result.append({
             'id': cookie_id,
-            'value': cookie_value,
+            'has_cookie': bool(cookie_value),
+            'cookie_length': len(cookie_value) if cookie_value else 0,
             'enabled': cookie_enabled,
             'auto_confirm': auto_confirm,
             'remark': remark,
@@ -1987,11 +2006,9 @@ def get_cookies_details(current_user: Dict[str, Any] = Depends(get_current_user)
             'following': cookie_details.get('following'),
             'profile_updated_at': cookie_details.get('profile_updated_at'),
             'runtime_state': cookie_manager.manager.get_task_state(cookie_id),
-            # 登录信息一并返回。这几个字段本来要前端再逐个请求
-            # /cookie/{id}/details 才拿得到，等于对同一份数据做 N+1 查询：
-            # 页面上有 7 处组件各自调用，账号一多首屏就被这些重复请求拖慢。
+            # 不回传 cookie value / 登录密码明文
             'username': cookie_details.get('username', ''),
-            'login_password': cookie_details.get('password', '') or cookie_details.get('login_password', ''),
+            'has_login_password': bool(raw_password),
             'show_browser': bool(cookie_details.get('show_browser', False)),
         })
     return result
@@ -2094,12 +2111,14 @@ def update_cookie_login_info(cid: str, update_data: AccountLoginInfoUpdate, curr
         if cid not in user_cookies:
             raise HTTPException(status_code=403, detail="无权限操作该Cookie")
 
-        # 使用现有的update_cookie_account_info方法更新登录信息
+        # 空密码表示不修改；仅非空才写入
+        password_arg = update_data.login_password if update_data.login_password else None
         success = db_manager.update_cookie_account_info(
             cid,
             username=update_data.username,
-            password=update_data.login_password,
-            show_browser=update_data.show_browser
+            password=password_arg,
+            show_browser=update_data.show_browser,
+            user_id=user_id,
         )
 
         if success:
@@ -2609,14 +2628,22 @@ async def password_login(
         
         if not account_id or not account or not password:
             return {'success': False, 'message': '账号ID、登录账号和密码不能为空'}
+
+        user_id = current_user['user_id']
+        existing_details = db_manager.get_cookie_details(account_id)
+        if existing_details:
+            owner_id = existing_details.get('user_id')
+            try:
+                same_owner = owner_id is not None and int(owner_id) == int(user_id)
+            except (TypeError, ValueError):
+                same_owner = False
+            if not same_owner:
+                return {'success': False, 'message': '无权操作该账号'}
         
         log_with_user('info', f"开始账号密码登录: {account_id}, 账号: {account}", current_user)
         
         # 生成会话ID
-        import secrets
         session_id = secrets.token_urlsafe(16)
-        
-        user_id = current_user['user_id']
         
         # 创建登录会话
         password_login_sessions[session_id] = {
@@ -2767,10 +2794,9 @@ async def get_account_face_verification_screenshot(
         
         # 检查账号是否属于当前用户
         user_id = current_user['user_id']
-        username = current_user['username']
         
         # 如果是管理员，允许访问所有账号
-        is_admin = username == 'admin'
+        is_admin = _user_is_admin(current_user)
         
         if not is_admin:
             cookie_info = db_manager.get_cookie_details(account_id)
@@ -2811,7 +2837,7 @@ async def get_account_face_verification_screenshot(
         screenshot_info = {
             'filename': filename,
             'account_id': account_id,
-            'path': f'/static/uploads/images/{filename}',
+            'path': f'/face-verification/screenshot-file/{account_id}',
             'size': stat.st_size,
             'created_time': stat.st_ctime,
             'created_time_str': datetime.fromtimestamp(stat.st_ctime).strftime('%Y-%m-%d %H:%M:%S')
@@ -2881,6 +2907,28 @@ async def delete_account_face_verification_screenshot(
 
 # ========================= 扫码登录相关接口 =========================
 
+@app.get("/face-verification/screenshot-file/{account_id}")
+async def get_face_verification_screenshot_file(
+    account_id: str,
+    current_user: Dict[str, Any] = Depends(get_current_user),
+):
+    """鉴权后流式返回人脸验证截图文件。"""
+    import glob
+    from fastapi.responses import FileResponse
+
+    if not _user_is_admin(current_user):
+        require_owned_cookie(account_id, current_user)
+
+    screenshots_dir = os.path.join(static_dir, 'uploads', 'images')
+    pattern = os.path.join(screenshots_dir, f'face_verify_{account_id}_*.jpg')
+    screenshot_files = glob.glob(pattern)
+    if not screenshot_files:
+        raise HTTPException(status_code=404, detail="未找到验证截图")
+
+    latest_file = max(screenshot_files, key=os.path.getmtime)
+    return FileResponse(latest_file, media_type="image/jpeg")
+
+
 @app.post("/qr-login/generate")
 async def generate_qr_code(current_user: Dict[str, Any] = Depends(get_current_user)):
     """生成扫码登录二维码"""
@@ -2890,6 +2938,9 @@ async def generate_qr_code(current_user: Dict[str, Any] = Depends(get_current_us
         result = await qr_login_manager.generate_qr_code()
 
         if result['success']:
+            session_id = result.get('session_id')
+            if session_id:
+                qr_login_owners[session_id] = current_user['user_id']
             log_with_user('info', f"扫码登录二维码生成成功: {result['session_id']}", current_user)
         else:
             log_with_user('warning', f"扫码登录二维码生成失败: {result.get('message', '未知错误')}", current_user)
@@ -2905,6 +2956,10 @@ async def generate_qr_code(current_user: Dict[str, Any] = Depends(get_current_us
 async def check_qr_code_status(session_id: str, current_user: Dict[str, Any] = Depends(get_current_user)):
     """检查扫码登录状态"""
     try:
+        owner_id = qr_login_owners.get(session_id)
+        if owner_id is not None and int(owner_id) != int(current_user['user_id']):
+            raise HTTPException(status_code=403, detail="无权操作该扫码会话")
+
         cleanup_qr_check_records()
 
         record = qr_check_processed.get(session_id)
@@ -3065,6 +3120,16 @@ async def process_qr_login_cookies(cookies: str, unb: str, current_user: Dict[st
     account_id = existing_account_id or normalized_unb
     is_new_account = existing_account_id is None
     if is_new_account:
+        # 全局已存在且归属他人则拒绝
+        existing_global = db_manager.get_cookie_details(account_id)
+        if existing_global:
+            owner_id = existing_global.get('user_id')
+            try:
+                same_owner = owner_id is not None and int(owner_id) == int(user_id)
+            except (TypeError, ValueError):
+                same_owner = False
+            if not same_owner:
+                raise PermissionError("无权操作该账号")
         counter = 1
         original_account_id = account_id
         while account_id in existing_cookies:
@@ -3254,6 +3319,7 @@ async def refresh_cookies_from_qr_login(
         if not cookie_id:
             return {'success': False, 'message': '缺少cookie_id'}
 
+        require_owned_cookie(cookie_id, current_user)
         log_with_user('info', f"开始使用扫码cookie刷新真实cookie: {cookie_id}", current_user)
 
         # 创建一个临时的XianyuLive实例来执行cookie刷新
@@ -3294,6 +3360,8 @@ async def refresh_cookies_from_qr_login(
             log_with_user('error', f"扫码cookie刷新失败: {cookie_id}", current_user)
             return {'success': False, 'message': '获取真实cookie失败'}
 
+    except HTTPException:
+        raise
     except Exception as e:
         log_with_user('error', f"扫码cookie刷新异常: {str(e)}", current_user)
         return {'success': False, 'message': f'刷新cookie失败: {str(e)}'}
@@ -3306,6 +3374,7 @@ async def reset_qr_cookie_refresh_cooldown(
 ):
     """重置指定账号的扫码登录Cookie刷新冷却时间"""
     try:
+        require_owned_cookie(cookie_id, current_user)
         log_with_user('info', f"重置扫码登录Cookie刷新冷却时间: {cookie_id}", current_user)
 
         # 检查cookie是否存在
@@ -3336,6 +3405,8 @@ async def reset_qr_cookie_refresh_cooldown(
                 'cookie_id': cookie_id
             }
 
+    except HTTPException:
+        raise
     except Exception as e:
         log_with_user('error', f"重置扫码登录冷却时间异常: {str(e)}", current_user)
         return {'success': False, 'message': f'重置冷却时间失败: {str(e)}'}
@@ -3348,6 +3419,7 @@ async def get_qr_cookie_refresh_cooldown_status(
 ):
     """获取指定账号的扫码登录Cookie刷新冷却状态"""
     try:
+        require_owned_cookie(cookie_id, current_user)
         # 检查cookie是否存在
         cookie_info = db_manager.get_cookie_by_id(cookie_id)
         if not cookie_info:
@@ -3381,6 +3453,8 @@ async def get_qr_cookie_refresh_cooldown_status(
                 'message': '账号没有活跃实例'
             }
 
+    except HTTPException:
+        raise
     except Exception as e:
         log_with_user('error', f"获取扫码登录冷却状态异常: {str(e)}", current_user)
         return {'success': False, 'message': f'获取冷却状态失败: {str(e)}'}
@@ -5055,7 +5129,7 @@ def delete_keyword_by_index(cid: str, index: int, current_user: Dict[str, Any] =
 
 
 @app.get("/debug/keywords-table-info")
-def debug_keywords_table_info(current_user: Dict[str, Any] = Depends(get_current_user)):
+def debug_keywords_table_info(current_user: Dict[str, Any] = Depends(require_admin)):
     """调试：检查keywords表结构"""
     try:
         import sqlite3
@@ -6146,10 +6220,10 @@ class ItemSearchMultipleRequest(BaseModel):
 @app.post("/items/search")
 async def search_items(
     search_request: ItemSearchRequest,
-    current_user: Optional[Dict[str, Any]] = Depends(get_current_user_optional)
+    current_user: Dict[str, Any] = Depends(get_current_user)
 ):
     """搜索闲鱼商品"""
-    user_info = f"【{current_user.get('username', 'unknown')}#{current_user.get('user_id', 'unknown')}】" if current_user else "【未登录】"
+    user_info = f"【{current_user.get('username', 'unknown')}#{current_user.get('user_id', 'unknown')}】"
 
     try:
         logger.info(f"{user_info} 开始单页搜索: 关键词='{search_request.keyword}', 页码={search_request.page}, 每页={search_request.page_size}")
@@ -6244,10 +6318,10 @@ async def check_valid_cookies(
 @app.post("/items/search_multiple")
 async def search_multiple_pages(
     search_request: ItemSearchMultipleRequest,
-    current_user: Optional[Dict[str, Any]] = Depends(get_current_user_optional)
+    current_user: Dict[str, Any] = Depends(get_current_user),
 ):
     """搜索多页闲鱼商品"""
-    user_info = f"【{current_user.get('username', 'unknown')}#{current_user.get('user_id', 'unknown')}】" if current_user else "【未登录】"
+    user_info = f"【{current_user.get('username', 'unknown')}#{current_user.get('user_id', 'unknown')}】"
 
     try:
         logger.info(f"{user_info} 开始多页搜索: 关键词='{search_request.keyword}', 页数={search_request.total_pages}")
@@ -6492,6 +6566,11 @@ def update_ai_reply_settings(cookie_id: str, settings: AIReplySettings, current_
 
         # 保存设置
         settings_dict = settings.dict()
+        if settings_dict.get('base_url'):
+            try:
+                settings_dict['base_url'] = validate_public_http_url(settings_dict['base_url'])
+            except UnsafeUrlError as e:
+                raise HTTPException(status_code=400, detail=f"不安全的 AI 接口地址: {e}")
         settings_dict['context_message_limit'] = max(
             2, min(30, settings.context_message_limit)
         )
@@ -6500,6 +6579,12 @@ def update_ai_reply_settings(cookie_id: str, settings: AIReplySettings, current_
         )
         if not settings_dict.get('api_key'):
             settings_dict['api_key'] = db_manager.get_account_ai_api_key(cookie_id)
+        base_url = (settings_dict.get('base_url') or '').strip()
+        if base_url:
+            try:
+                settings_dict['base_url'] = validate_public_http_url(base_url)
+            except UnsafeUrlError as exc:
+                raise HTTPException(status_code=400, detail=f"AI base_url 不安全: {exc}") from exc
         settings_dict['custom_prompts'] = ai_reply_engine.serialize_custom_prompts(
             ai_reply_engine.parse_custom_prompts(settings.custom_prompts)
         )
@@ -7389,7 +7474,7 @@ def get_system_stats(current_user: Dict[str, Any] = Depends(require_auth)):
     """统计信息：管理员看全系统，普通用户只看自己名下的（总览页对两类用户都开放）"""
     from app.db_manager import db_manager
     try:
-        is_admin = current_user['username'] == ADMIN_USERNAME
+        is_admin = _user_is_admin(current_user)
         log_with_user('info', "查询统计信息", current_user)
 
         # 普通用户：total_users 不展示也无权限含义，给 0 占位保持字段结构一致
@@ -8097,8 +8182,18 @@ def get_user_orders(
         # 获取用户的所有Cookie
         user_cookies = db_manager.get_all_cookies(user_id)
 
-        # 如果指定了cookie_id筛选
-        if cookie_id and cookie_id in user_cookies:
+        # 如果指定了cookie_id筛选但不属于当前用户，返回空列表
+        if cookie_id:
+            if cookie_id not in user_cookies:
+                return {
+                    "success": True,
+                    "data": [],
+                    "total": 0,
+                    "page": page,
+                    "page_size": page_size,
+                    "total_pages": 0,
+                    "status_counts": {},
+                }
             user_cookies = {cookie_id: user_cookies[cookie_id]}
 
         # 获取所有订单数据
@@ -9358,38 +9453,33 @@ async def import_orders(
 
                 # 检查订单是否已存在
                 existing_order = db_manager.get_order_by_id(order_id)
+                if existing_order and existing_order.get('cookie_id') not in user_cookies:
+                    results.append({
+                        'order_id': order_id,
+                        'success': False,
+                        'message': '无权操作该订单'
+                    })
+                    failed_count += 1
+                    continue
 
-                # 准备订单数据，直接使用 insert_or_update_order 的参数名
-                # 构建参数字典，只传递非 None 的值
+                # 仅传递 insert_or_update_order 支持的参数
                 insert_params = {
                     'order_id': order_id,
                     'cookie_id': cookie_id
                 }
-
-                # 前端字段名 -> 数据库参数名映射
-                param_mapping = {
-                    'item_id': 'item_id',
-                    'buyer_id': 'buyer_id',
-                    'receiver_name': 'receiver_name',
-                    'receiver_phone': 'receiver_phone',
-                    'receiver_address': 'receiver_address',
-                    'receiver_city': 'receiver_city',
-                    'status': 'order_status',  # 注意：前端用 status，后端用 order_status
-                    'status_text': 'status_text',
-                    'order_time': 'order_time',
-                    'pay_time': 'pay_time',
-                    'quantity': 'quantity',
-                    'amount': 'amount',
-                    'item_title': 'item_title',
-                    'item_price': 'item_price',
-                    'item_image': 'item_image'
+                allowed_fields = {
+                    'item_id', 'buyer_id', 'receiver_name', 'receiver_phone',
+                    'receiver_address', 'receiver_city', 'quantity', 'amount',
                 }
-
-                # 遍历订单数据，添加到参数字典
-                for field, value in order_data.items():
-                    if value is not None and field in param_mapping:
-                        param_name = param_mapping[field]
-                        insert_params[param_name] = value
+                for field in allowed_fields:
+                    value = order_data.get(field)
+                    if value is not None:
+                        insert_params[field] = value
+                # status → order_status；丢弃不支持的字段
+                if order_data.get('status') is not None:
+                    insert_params['order_status'] = order_data['status']
+                elif order_data.get('order_status') is not None:
+                    insert_params['order_status'] = order_data['order_status']
 
                 # 使用 insert_or_update_order 统一处理
                 db_manager.insert_or_update_order(**insert_params)
@@ -9615,7 +9705,12 @@ def list_quick_phrases(
 ):
     """获取快捷短语列表，供人工客服快速插入常用话术。"""
     from app.db_manager import db_manager
-    return {'success': True, 'data': db_manager.get_quick_phrases(include_disabled)}
+    return {
+        'success': True,
+        'data': db_manager.get_quick_phrases(
+            include_disabled, user_id=current_user['user_id']
+        ),
+    }
 
 
 @app.post('/quick-phrases')
@@ -9632,7 +9727,11 @@ def create_quick_phrase(
         raise HTTPException(status_code=400, detail="标题和内容不能为空")
 
     phrase_id = db_manager.create_quick_phrase(
-        title.strip(), content.strip(), category.strip() or '默认', sort_order
+        title.strip(),
+        content.strip(),
+        category.strip() or '默认',
+        sort_order,
+        user_id=current_user['user_id'],
     )
     if not phrase_id:
         raise HTTPException(status_code=500, detail="新增快捷短语失败")
@@ -9653,8 +9752,13 @@ def update_quick_phrase(
     from app.db_manager import db_manager
 
     ok = db_manager.update_quick_phrase(
-        phrase_id, title=title, content=content, category=category,
-        sort_order=sort_order, enabled=enabled,
+        phrase_id,
+        user_id=current_user['user_id'],
+        title=title,
+        content=content,
+        category=category,
+        sort_order=sort_order,
+        enabled=enabled,
     )
     if not ok:
         raise HTTPException(status_code=404, detail="快捷短语不存在或无字段更新")
@@ -9668,7 +9772,7 @@ def delete_quick_phrase(
 ):
     from app.db_manager import db_manager
 
-    if not db_manager.delete_quick_phrase(phrase_id):
+    if not db_manager.delete_quick_phrase(phrase_id, user_id=current_user['user_id']):
         raise HTTPException(status_code=404, detail="快捷短语不存在")
     log_with_user('info', f"删除快捷短语: {phrase_id}", current_user)
     return {'success': True}
@@ -9681,7 +9785,11 @@ def use_quick_phrase(
 ):
     """记录一次使用，用于统计高频短语。"""
     from app.db_manager import db_manager
-    return {'success': db_manager.increment_quick_phrase_usage(phrase_id)}
+    return {
+        'success': db_manager.increment_quick_phrase_usage(
+            phrase_id, user_id=current_user['user_id']
+        )
+    }
 
 
 @app.post('/api/captcha/manual-session')

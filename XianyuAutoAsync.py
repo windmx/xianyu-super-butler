@@ -17,7 +17,7 @@ from app.config import (
     WEBSOCKET_URL, HEARTBEAT_INTERVAL, HEARTBEAT_TIMEOUT,
     TOKEN_REFRESH_INTERVAL, TOKEN_RETRY_INTERVAL, COOKIES_STR,
     LOG_CONFIG, AUTO_REPLY, DEFAULT_HEADERS, WEBSOCKET_HEADERS,
-    APP_CONFIG, API_ENDPOINTS
+    APP_CONFIG, API_ENDPOINTS, MESSAGE_EXPIRE_TIME,
 )
 from app.config import config as cfg  # 导入config实例（不是模块），使用别名避免冲突
 import sys
@@ -920,7 +920,7 @@ class XianyuLive:
 
         # Cookie刷新定时任务
         self.cookie_refresh_task = None
-        self.cookie_refresh_interval = 1200  # 1小时 = 3600秒
+        self.cookie_refresh_interval = 3600  # 1小时 = 3600秒
         self.last_cookie_refresh_time = 0
         self.cookie_refresh_lock = asyncio.Lock()  # 使用Lock防止重复执行Cookie刷新
         self.cookie_refresh_enabled = True  # 是否启用Cookie刷新功能
@@ -1341,7 +1341,7 @@ class XianyuLive:
 
 
     def can_auto_delivery(self, order_id: str) -> bool:
-        """检查是否可以进行自动发货（防重复发货）- 基于订单ID"""
+        """检查是否可以进行自动发货（防重复发货）- 基于订单ID + 持久化记录"""
         if not order_id:
             # 如果没有订单ID，则不进行冷却检查，允许发货
             return True
@@ -1352,6 +1352,25 @@ class XianyuLive:
 
         if order_id in self.delivery_blocked_orders:
             logger.warning(f"【{self.cookie_id}】订单 {order_id} 存在部分发货或内容消耗异常，需要人工处理，跳过自动重试")
+            return False
+
+        try:
+            record = db_manager.get_delivery_record(order_id)
+            if record and record.get('status') in {'claimed', 'sent', 'manual'}:
+                status = record.get('status')
+                if status == 'sent':
+                    self.delivery_sent_orders.add(order_id)
+                else:
+                    self.delivery_blocked_orders.add(order_id)
+                logger.info(f"【{self.cookie_id}】订单 {order_id} 已有发货记录({status})，跳过自动发货")
+                return False
+            order = db_manager.get_order_by_id(order_id)
+            if order and order.get('system_shipped'):
+                self.delivery_sent_orders.add(order_id)
+                logger.info(f"【{self.cookie_id}】订单 {order_id} system_shipped=1，跳过自动发货")
+                return False
+        except Exception as e:
+            logger.error(f"【{self.cookie_id}】读取发货幂等记录失败: {self._safe_str(e)}")
             return False
 
         current_time = time.time()
@@ -1367,6 +1386,10 @@ class XianyuLive:
         """标记订单已发货"""
         self.delivery_sent_orders.add(order_id)
         self.last_delivery_time[order_id] = time.time()
+        try:
+            db_manager.finish_order_delivery(order_id, 'sent')
+        except Exception as e:
+            logger.error(f"【{self.cookie_id}】持久化发货成功状态失败: {self._safe_str(e)}")
         logger.info(f"【{self.cookie_id}】订单 {order_id} 已标记为发货")
 
         if not update_order_status:
@@ -1934,6 +1957,13 @@ class XianyuLive:
                     logger.info(f'[{msg_time}] 【{self.cookie_id}】订单 {order_id} 在获取锁后检查发现仍在冷却期，跳过发货')
                     return
 
+                # 持久化抢占：重启后仍能拦住同一订单重复发货
+                claim_result = db_manager.claim_order_delivery(order_id, self.cookie_id)
+                if claim_result != 'proceed':
+                    self.delivery_blocked_orders.add(order_id)
+                    logger.info(f'[{msg_time}] 【{self.cookie_id}】订单 {order_id} 发货认领失败({claim_result})，跳过')
+                    return
+
                 protection_result = await self.apply_delivery_block_rules(
                     order_id=order_id,
                     buyer_id=send_user_id,
@@ -1946,6 +1976,12 @@ class XianyuLive:
                         f'[{msg_time}] 【{self.cookie_id}】订单 {order_id} 已停止自动发货: '
                         f'{protection_result["reason"]}'
                     )
+                    try:
+                        db_manager.finish_order_delivery(order_id, 'manual')
+                    except Exception as persist_e:
+                        logger.error(
+                            f"【{self.cookie_id}】持久化拦截发货记录失败: {self._safe_str(persist_e)}"
+                        )
                     return
                 card_only_delivery = protection_result["action"] == "card_only"
 
@@ -2163,6 +2199,16 @@ class XianyuLive:
                             # 内容可能已从批量卡池取出，自动重试可能重复消耗或重复发送，转人工处理。
                             self.delivery_blocked_orders.add(order_id)
                             self.last_delivery_time[order_id] = time.time()
+                            try:
+                                db_manager.finish_order_delivery(
+                                    order_id,
+                                    'manual',
+                                    delivery_contents if delivery_contents else None,
+                                )
+                            except Exception as persist_e:
+                                logger.error(
+                                    f"【{self.cookie_id}】持久化人工发货记录失败: {self._safe_str(persist_e)}"
+                                )
                             failure_detail = (
                                 f"应发 {quantity_to_send} 个，获取 {len(delivery_contents)} 个，"
                                 f"成功发送 {sent_count} 个"
@@ -2179,11 +2225,26 @@ class XianyuLive:
                             )
                     else:
                         logger.warning(f'[{msg_time}] 【自动发货】未找到匹配的发货规则或获取发货内容失败')
+                        # 尚未消耗卡密，释放认领以便规则补齐后重试
+                        try:
+                            db_manager.release_order_delivery(order_id)
+                        except Exception as release_e:
+                            logger.error(
+                                f"【{self.cookie_id}】释放发货认领失败: {self._safe_str(release_e)}"
+                            )
                         # 发送自动发货失败通知
                         await self.send_delivery_failure_notification(send_user_name, send_user_id, item_id, "未找到匹配的发货规则或获取发货内容失败", chat_id)
 
                 except Exception as e:
                     logger.error(f"自动发货处理异常: {self._safe_str(e)}")
+                    try:
+                        # 可能已扣库存：转人工，禁止自动重试
+                        db_manager.finish_order_delivery(order_id, 'manual')
+                        self.delivery_blocked_orders.add(order_id)
+                    except Exception as persist_e:
+                        logger.error(
+                            f"【{self.cookie_id}】异常后持久化发货记录失败: {self._safe_str(persist_e)}"
+                        )
                     # 发送自动发货异常通知
                     await self.send_delivery_failure_notification(send_user_name, send_user_id, item_id, f"自动发货处理异常: {str(e)}", chat_id)
 
@@ -5346,76 +5407,44 @@ class XianyuLive:
                 except Exception as attach_error:
                     logger.error(f"添加邮件附件失败: {self._safe_str(attach_error)}")
 
-            # 发送邮件
-            server = None
-            try:
-                if smtp_port == 465:
-                    # 使用SSL连接（端口465）
-                    server = smtplib.SMTP_SSL(smtp_server, smtp_port, timeout=30)
-                else:
-                    # 使用普通连接，然后升级到TLS（端口587）
-                    server = smtplib.SMTP(smtp_server, smtp_port, timeout=30)
-                    if smtp_use_tls:
-                        server.starttls()
-                
-                # 尝试登录
+            # 阻塞 SMTP 放到线程池，避免卡住事件循环
+            def _smtp_send():
+                server = None
                 try:
-                    server.login(email_user, email_password)
-                except smtplib.SMTPAuthenticationError as auth_error:
-                    error_code = auth_error.smtp_code if hasattr(auth_error, 'smtp_code') else None
-                    error_msg = str(auth_error)
-                    
-                    # 提供详细的错误提示
-                    logger.error(f"邮件SMTP认证失败 (错误码: {error_code})")
-                    logger.error(f"邮箱地址: {email_user}")
-                    logger.error(f"SMTP服务器: {smtp_server}:{smtp_port}")
-                    logger.error(f"错误详情: {error_msg}")
-                    
-                    # 根据常见错误提供解决建议
-                    suggestions = []
-                    if 'qq.com' in email_user.lower() or 'qq' in smtp_server.lower():
-                        suggestions.append("QQ邮箱需要使用授权码而不是登录密码")
-                        suggestions.append("请到QQ邮箱设置 -> 账户 -> 开启SMTP服务 -> 生成授权码")
-                    elif 'gmail.com' in email_user.lower() or 'gmail' in smtp_server.lower():
-                        suggestions.append("Gmail需要使用应用专用密码")
-                        suggestions.append("请到Google账户 -> 安全性 -> 两步验证 -> 应用专用密码")
-                        suggestions.append("或启用'允许不够安全的应用访问'（不推荐）")
-                    elif '163.com' in email_user.lower() or '126.com' in email_user.lower() or 'yeah.net' in email_user.lower():
-                        suggestions.append("网易邮箱需要使用授权码")
-                        suggestions.append("请到邮箱设置 -> POP3/SMTP/IMAP -> 开启SMTP服务 -> 生成授权码")
+                    if smtp_port == 465:
+                        server = smtplib.SMTP_SSL(smtp_server, smtp_port, timeout=30)
                     else:
-                        suggestions.append("请检查邮箱密码/授权码是否正确")
-                        suggestions.append("某些邮箱服务商需要使用授权码而不是登录密码")
-                        suggestions.append("请查看邮箱服务商的SMTP设置说明")
-                    
-                    if suggestions:
-                        logger.error("解决建议:")
-                        for i, suggestion in enumerate(suggestions, 1):
-                            logger.error(f"  {i}. {suggestion}")
-                    
-                    raise  # 重新抛出异常
-                
-                server.send_message(msg)
-                logger.info(f"邮件通知发送成功: {recipient_email}")
-
-            finally:
-                # 确保关闭连接
-                if server:
-                    try:
-                        server.quit()
-                    except:
+                        server = smtplib.SMTP(smtp_server, smtp_port, timeout=30)
+                        if smtp_use_tls:
+                            server.starttls()
+                    server.login(email_user, email_password)
+                    server.send_message(msg)
+                finally:
+                    if server:
                         try:
-                            server.close()
-                        except:
-                            pass
+                            server.quit()
+                        except Exception:
+                            try:
+                                server.close()
+                            except Exception:
+                                pass
 
-        except smtplib.SMTPAuthenticationError:
-            # 认证错误已在上面处理，这里不再重复记录
-            pass
-        except smtplib.SMTPException as smtp_error:
-            logger.error(f"SMTP协议错误: {self._safe_str(smtp_error)}")
-            logger.error(f"SMTP服务器: {smtp_server}:{smtp_port}")
-            logger.error(f"请检查SMTP服务器地址和端口配置是否正确")
+            try:
+                await asyncio.to_thread(_smtp_send)
+                logger.info(f"邮件通知发送成功: {recipient_email}")
+            except smtplib.SMTPAuthenticationError as auth_error:
+                error_code = getattr(auth_error, 'smtp_code', None)
+                logger.error(f"邮件SMTP认证失败 (错误码: {error_code})")
+                logger.error(f"邮箱地址: {email_user}")
+                logger.error(f"SMTP服务器: {smtp_server}:{smtp_port}")
+                logger.error(f"错误详情: {auth_error}")
+            except smtplib.SMTPException as smtp_error:
+                logger.error(f"SMTP协议错误: {self._safe_str(smtp_error)}")
+                logger.error(f"SMTP服务器: {smtp_server}:{smtp_port}")
+            except Exception as e:
+                logger.error(f"发送邮件通知异常: {self._safe_str(e)}")
+                import traceback
+                logger.error(f"邮件发送详细错误: {traceback.format_exc()}")
         except Exception as e:
             logger.error(f"发送邮件通知异常: {self._safe_str(e)}")
             import traceback
@@ -6418,6 +6447,10 @@ class XianyuLive:
                             batch_queue = db_manager.consume_batch_data_batch(
                                 rule['card_id'],
                                 required_count,
+                                order_id=order_id,
+                                item_id=item_id,
+                                buyer_id=send_user_id,
+                                cookie_id=self.cookie_id,
                             )
                             if not batch_queue:
                                 logger.warning(
@@ -6581,6 +6614,13 @@ class XianyuLive:
                 headers = json.loads(headers)
             if isinstance(params, str):
                 params = json.loads(params)
+
+            try:
+                from app.services.url_guard import validate_public_http_url, UnsafeUrlError
+                url = validate_public_http_url(url)
+            except UnsafeUrlError as url_err:
+                logger.error(f"API卡券地址不安全，已拦截: {url_err}")
+                return None
 
             # 如果是POST请求且有动态参数，进行参数替换
             if method == 'POST' and params:
@@ -7267,6 +7307,21 @@ class XianyuLive:
                     await self.send_heartbeat(ws)
                     consecutive_failures = 0  # 重置失败计数
 
+                    # 长时间未收到心跳响应则主动关连接，触发重连
+                    if (
+                        self.last_heartbeat_response
+                        and (time.time() - self.last_heartbeat_response) > self.heartbeat_timeout
+                    ):
+                        logger.error(
+                            f"【{self.cookie_id}】心跳响应超时"
+                            f"（>{self.heartbeat_timeout}s），关闭 WebSocket"
+                        )
+                        try:
+                            await ws.close()
+                        except Exception:
+                            pass
+                        break
+
                     await self._interruptible_sleep(self.heartbeat_interval)
 
                 except asyncio.CancelledError:
@@ -7278,7 +7333,11 @@ class XianyuLive:
                     logger.error(f"心跳发送失败 ({consecutive_failures}/{max_failures}): {self._safe_str(e)}")
 
                     if consecutive_failures >= max_failures:
-                        logger.error(f"【{self.cookie_id}】心跳连续失败{max_failures}次，停止心跳循环")
+                        logger.error(f"【{self.cookie_id}】心跳连续失败{max_failures}次，关闭 WebSocket")
+                        try:
+                            await ws.close()
+                        except Exception:
+                            pass
                         break
 
                     # 失败后短暂等待再重试，使用可中断的sleep
@@ -7339,6 +7398,13 @@ class XianyuLive:
                     # 清理过期的通知、发货和订单确认记录（防止内存泄漏）
                     self._cleanup_instance_caches()
                     await asyncio.sleep(0)  # 让出控制权，允许检查取消信号
+
+                    # 清理订单状态处理器中过期的待处理更新
+                    try:
+                        from app.order_status_handler import order_status_handler
+                        order_status_handler.clear_old_pending_updates()
+                    except Exception as pending_clean_e:
+                        logger.debug(f"【{self.cookie_id}】清理待处理订单更新失败: {pending_clean_e}")
 
                     # 清理QR登录过期会话（每5分钟检查一次）
                     try:
@@ -8022,7 +8088,7 @@ class XianyuLive:
             finally:
                 self._buyer_interaction_triggering = False
 
-        asyncio.create_task(run())
+        self._create_tracked_task(run())
 
     async def _run_buyer_interactions(self, rate_on: bool, flower_on: bool) -> dict:
         """对已完结订单执行评价和求花。
@@ -8124,7 +8190,7 @@ class XianyuLive:
                         else:
                             logger.info(f"【{self.cookie_id}】开始执行Cookie刷新任务...")
                             # 在独立的任务中执行Cookie刷新，避免阻塞主循环
-                            asyncio.create_task(self._execute_cookie_refresh(current_time))
+                            self._create_tracked_task(self._execute_cookie_refresh(current_time))
 
                     # 每分钟检查一次是否需要执行
                     await self._interruptible_sleep(60)
@@ -9523,7 +9589,8 @@ class XianyuLive:
                 "send_user_name": send_user_name,
                 "item_id": item_id,
                 "send_message": send_message,
-                "chat_id": chat_id
+                "chat_id": chat_id,
+                "api_key": db_manager.get_system_setting('qq_reply_secret_key') or "",
             }
 
             async with self.session.post(
@@ -10521,7 +10588,7 @@ class XianyuLive:
 
 
             # 判断消息方向
-            if send_user_id == self.myid:
+            if str(send_user_id) == str(self.myid):
                 await self._handle_seller_sent_message(message, chat_id, item_id, send_message, create_time, msg_time)
                 return
             else:
@@ -10753,6 +10820,20 @@ class XianyuLive:
                 except Exception as e:
                     logger.error(f"处理卡片消息异常: {self._safe_str(e)}")
                     # 如果处理异常，继续正常处理流程（会受到暂停影响）
+
+            # 过期消息跳过自动回复（MESSAGE_EXPIRE_TIME 单位为毫秒）
+            if create_time:
+                try:
+                    age_ms = int(time.time() * 1000) - int(create_time)
+                    expire_ms = int(MESSAGE_EXPIRE_TIME)
+                    if age_ms > expire_ms:
+                        logger.info(
+                            f"[{msg_time}] 【{self.cookie_id}】消息过期"
+                            f"（age={age_ms}ms > {expire_ms}ms），跳过自动回复"
+                        )
+                        return
+                except (TypeError, ValueError):
+                    pass
 
             # 使用防抖机制处理聊天消息回复
             # 如果用户连续发送消息，等待用户停止发送后再回复最后一条消息
