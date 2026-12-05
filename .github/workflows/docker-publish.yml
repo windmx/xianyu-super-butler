@@ -16,6 +16,9 @@ on:
       - 'v*'
     branches:
       - main
+    paths-ignore:
+      # 仅更新 fork 星标文档时不触发镜像构建（与 CI 跨 workflow 强依赖相比，paths-ignore 更稳妥）
+      - 'docs/fork-network-stars.*'
   workflow_dispatch:
 
 env:

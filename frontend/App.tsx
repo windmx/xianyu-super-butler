@@ -64,6 +64,11 @@ const App: React.FC = () => {
   const [loginNotice, setLoginNotice] = useState('');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [isAdmin, setIsAdmin] = useState(false);
+  // 首次访问后再挂载页面：登录时不一次性拉起全部懒加载模块；访问过的 tab 保持挂载（hidden）以保留状态
+  const [visitedTabs, setVisitedTabs] = useState<Record<string, boolean>>(() => {
+    const initial = localStorage.getItem('active_page') || 'dashboard';
+    return { [initial]: true, dashboard: true };
+  });
 
   // 注册相关。是否显示入口由后台「允许用户注册」控制，
   // 是否需要填验证码由后台「注册邮箱验证」控制（没配 SMTP 时可以关掉）。
@@ -230,6 +235,7 @@ const App: React.FC = () => {
 
   useEffect(() => {
     localStorage.setItem('active_page', activeTab);
+    setVisitedTabs(prev => (prev[activeTab] ? prev : { ...prev, [activeTab]: true }));
   }, [activeTab]);
 
   // 普通用户不能停留在系统级页面（入口已隐藏，这里兜底清掉本地记忆的 tab）
@@ -237,6 +243,8 @@ const App: React.FC = () => {
     if (!isAdmin && ADMIN_ONLY_TABS.includes(activeTab)) setActiveTab('dashboard');
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isAdmin]);
+
+  const shouldRenderPage = (id: string) => activeTab === id || Boolean(visitedTabs[id]);
 
   const handleLogin = async (e: React.FormEvent) => {
       e.preventDefault();
@@ -603,57 +611,81 @@ const App: React.FC = () => {
             ? 'h-[calc(100vh-3.5rem)] lg:h-screen overflow-hidden'
             : 'mx-auto max-w-[1320px] p-4 pb-10 sm:p-6 lg:p-8'
         }>
-          <section hidden={activeTab !== 'dashboard'}>
-            <Suspense fallback={activeTab === 'dashboard' ? <PageLoader /> : null}><Dashboard /></Suspense>
-          </section>
-          <section hidden={activeTab !== 'accounts'}>
-            <Suspense fallback={activeTab === 'accounts' ? <PageLoader /> : null}><AccountList isActive={activeTab === 'accounts'} /></Suspense>
-          </section>
-          <section hidden={activeTab !== 'items'}>
-            <Suspense fallback={activeTab === 'items' ? <PageLoader /> : null}><ItemList isActive={activeTab === 'items'} /></Suspense>
-          </section>
-          <section hidden={activeTab !== 'product-automation'}>
-            <Suspense fallback={activeTab === 'product-automation' ? <PageLoader /> : null}><ProductAutomation /></Suspense>
-          </section>
-          <section hidden={activeTab !== 'orders'}>
-            <Suspense fallback={activeTab === 'orders' ? <PageLoader /> : null}><OrderList isActive={activeTab === 'orders'} /></Suspense>
-          </section>
-          <section hidden={activeTab !== 'cards'}>
-            <Suspense fallback={activeTab === 'cards' ? <PageLoader /> : null}><CardList isActive={activeTab === 'cards'} /></Suspense>
-          </section>
-          <section hidden={activeTab !== 'auto-reply'}>
-            <Suspense fallback={activeTab === 'auto-reply' ? <PageLoader /> : null}><Keywords mode="reply" /></Suspense>
-          </section>
-          <section hidden={activeTab !== 'ai-reply'}>
-            <Suspense fallback={activeTab === 'ai-reply' ? <PageLoader /> : null}><AIReply /></Suspense>
-          </section>
-          <section hidden={activeTab !== 'messages'} className="h-full min-h-0">
-            <Suspense fallback={activeTab === 'messages' ? <PageLoader /> : null}>
-              <MessageManagement isActive={activeTab === 'messages'} />
-            </Suspense>
-          </section>
-          <section hidden={activeTab !== 'notifications'}>
-            <Suspense fallback={activeTab === 'notifications' ? <PageLoader /> : null}>
-              <NotificationsAndLogs isAdmin={isAdmin} />
-            </Suspense>
-          </section>
-          {isAdmin && (
+          {shouldRenderPage('dashboard') && (
+            <section hidden={activeTab !== 'dashboard'}>
+              <Suspense fallback={activeTab === 'dashboard' ? <PageLoader /> : null}><Dashboard /></Suspense>
+            </section>
+          )}
+          {shouldRenderPage('accounts') && (
+            <section hidden={activeTab !== 'accounts'}>
+              <Suspense fallback={activeTab === 'accounts' ? <PageLoader /> : null}><AccountList isActive={activeTab === 'accounts'} /></Suspense>
+            </section>
+          )}
+          {shouldRenderPage('items') && (
+            <section hidden={activeTab !== 'items'}>
+              <Suspense fallback={activeTab === 'items' ? <PageLoader /> : null}><ItemList isActive={activeTab === 'items'} /></Suspense>
+            </section>
+          )}
+          {shouldRenderPage('product-automation') && (
+            <section hidden={activeTab !== 'product-automation'}>
+              <Suspense fallback={activeTab === 'product-automation' ? <PageLoader /> : null}><ProductAutomation /></Suspense>
+            </section>
+          )}
+          {shouldRenderPage('orders') && (
+            <section hidden={activeTab !== 'orders'}>
+              <Suspense fallback={activeTab === 'orders' ? <PageLoader /> : null}><OrderList isActive={activeTab === 'orders'} /></Suspense>
+            </section>
+          )}
+          {shouldRenderPage('cards') && (
+            <section hidden={activeTab !== 'cards'}>
+              <Suspense fallback={activeTab === 'cards' ? <PageLoader /> : null}><CardList isActive={activeTab === 'cards'} /></Suspense>
+            </section>
+          )}
+          {shouldRenderPage('auto-reply') && (
+            <section hidden={activeTab !== 'auto-reply'}>
+              <Suspense fallback={activeTab === 'auto-reply' ? <PageLoader /> : null}><Keywords mode="reply" /></Suspense>
+            </section>
+          )}
+          {shouldRenderPage('ai-reply') && (
+            <section hidden={activeTab !== 'ai-reply'}>
+              <Suspense fallback={activeTab === 'ai-reply' ? <PageLoader /> : null}><AIReply /></Suspense>
+            </section>
+          )}
+          {shouldRenderPage('messages') && (
+            <section hidden={activeTab !== 'messages'} className="h-full min-h-0">
+              <Suspense fallback={activeTab === 'messages' ? <PageLoader /> : null}>
+                <MessageManagement isActive={activeTab === 'messages'} />
+              </Suspense>
+            </section>
+          )}
+          {shouldRenderPage('notifications') && (
+            <section hidden={activeTab !== 'notifications'}>
+              <Suspense fallback={activeTab === 'notifications' ? <PageLoader /> : null}>
+                <NotificationsAndLogs isAdmin={isAdmin} />
+              </Suspense>
+            </section>
+          )}
+          {isAdmin && shouldRenderPage('users') && (
             <section hidden={activeTab !== 'users'}>
               <Suspense fallback={activeTab === 'users' ? <PageLoader /> : null}><UserManagement /></Suspense>
             </section>
           )}
           {/* 系统设置页面含 SMTP/注册开关等系统级配置，普通用户不挂载（后端接口同样只放行业务白名单） */}
-          {isAdmin && (
+          {isAdmin && shouldRenderPage('settings') && (
             <section hidden={activeTab !== 'settings'}>
               <Suspense fallback={activeTab === 'settings' ? <PageLoader /> : null}><Settings /></Suspense>
             </section>
           )}
-          <section hidden={activeTab !== 'buyer-interaction'}>
-            <Suspense fallback={activeTab === 'buyer-interaction' ? <PageLoader /> : null}><BuyerInteraction /></Suspense>
-          </section>
-          <section hidden={activeTab !== 'about'}>
-            <Suspense fallback={activeTab === 'about' ? <PageLoader /> : null}><About /></Suspense>
-          </section>
+          {shouldRenderPage('buyer-interaction') && (
+            <section hidden={activeTab !== 'buyer-interaction'}>
+              <Suspense fallback={activeTab === 'buyer-interaction' ? <PageLoader /> : null}><BuyerInteraction /></Suspense>
+            </section>
+          )}
+          {shouldRenderPage('about') && (
+            <section hidden={activeTab !== 'about'}>
+              <Suspense fallback={activeTab === 'about' ? <PageLoader /> : null}><About /></Suspense>
+            </section>
+          )}
         </div>
       </main>
     </div>

@@ -121,6 +121,9 @@ const AccountList: React.FC<{ isActive?: boolean }> = ({ isActive = true }) => {
       setAccounts(accountsWithAI);
     } catch (error) {
       console.error('Failed to load accounts:', error);
+      if (!options?.silent) {
+        notify(error instanceof Error ? error.message : '加载账号列表失败', 'error');
+      }
     } finally {
       if (!options?.silent) setLoading(false);
     }
@@ -290,8 +293,9 @@ const AccountList: React.FC<{ isActive?: boolean }> = ({ isActive = true }) => {
     const connect = () => {
       if (closed) return;
       const scheme = location.protocol === 'https:' ? 'wss' : 'ws';
+      const token = encodeURIComponent(localStorage.getItem('auth_token') || '');
       const ws = new WebSocket(
-        `${scheme}://${location.host}/api/captcha/ws/${encodeURIComponent(captchaAccount.id)}`
+        `${scheme}://${location.host}/api/captcha/ws/${encodeURIComponent(captchaAccount.id)}?token=${token}`
       );
       captchaWsRef.current = ws;
 
@@ -363,15 +367,31 @@ const AccountList: React.FC<{ isActive?: boolean }> = ({ isActive = true }) => {
     setEditingAccount(account);
     setEditForm({
       remark: account.remark || account.note || '',
-      cookie: account.cookie || account.value || '',
+      // Cookie / 密码留空表示不修改，避免把已有密钥回显到表单
+      cookie: '',
       auto_confirm: account.auto_confirm || false,
       pause_duration: account.pause_duration || 0,
       username: account.username || '',
-      login_password: account.login_password || '',
+      login_password: '',
       show_browser: account.show_browser || false,
       showLoginPassword: false,
     });
     setActiveModal('edit');
+  };
+
+  const cookieHint = (account: AccountDetail | null) => {
+    if (!account) return '';
+    if (typeof account.cookie_length === 'number' && account.cookie_length > 0) {
+      return `已配置 Cookie（长度约 ${account.cookie_length} 字符），留空表示不修改`;
+    }
+    if (account.has_cookie) {
+      return '已配置 Cookie，留空表示不修改';
+    }
+    const legacy = account.cookie || account.value || '';
+    if (legacy) {
+      return `当前 Cookie 长度约 ${legacy.length} 字符，留空表示不修改`;
+    }
+    return '尚未配置 Cookie，填写后保存即可写入';
   };
 
   const openAIModal = async (account: AccountDetail) => {
@@ -415,9 +435,9 @@ const AccountList: React.FC<{ isActive?: boolean }> = ({ isActive = true }) => {
         promises.push(updateAccountRemark(editingAccount.id, editForm.remark));
       }
 
-      // 更新Cookie
-      if (editForm.cookie && editForm.cookie !== (editingAccount.cookie || editingAccount.value || '')) {
-        promises.push(updateAccountCookie(editingAccount.id, editForm.cookie));
+      // 仅当用户输入了新 Cookie 时才更新
+      if (editForm.cookie.trim()) {
+        promises.push(updateAccountCookie(editingAccount.id, editForm.cookie.trim()));
       }
 
       // 更新自动确认
@@ -430,17 +450,25 @@ const AccountList: React.FC<{ isActive?: boolean }> = ({ isActive = true }) => {
         promises.push(updateAccountPauseDuration(editingAccount.id, editForm.pause_duration));
       }
 
-      // 更新登录信息
+      // 更新登录信息：密码留空表示不修改
+      const passwordChanged = Boolean(editForm.login_password.trim());
       if (
         editForm.username !== (editingAccount.username || '') ||
-        editForm.login_password !== (editingAccount.login_password || '') ||
+        passwordChanged ||
         editForm.show_browser !== (editingAccount.show_browser || false)
       ) {
-        promises.push(updateAccountLoginInfo(editingAccount.id, {
+        const loginPayload: {
+          username?: string;
+          login_password?: string;
+          show_browser?: boolean;
+        } = {
           username: editForm.username,
-          login_password: editForm.login_password,
           show_browser: editForm.show_browser,
-        }));
+        };
+        if (passwordChanged) {
+          loginPayload.login_password = editForm.login_password;
+        }
+        promises.push(updateAccountLoginInfo(editingAccount.id, loginPayload));
       }
 
       await Promise.all(promises);
@@ -951,10 +979,14 @@ const AccountList: React.FC<{ isActive?: boolean }> = ({ isActive = true }) => {
                 <textarea
                   value={editForm.cookie}
                   onChange={(e) => setEditForm({ ...editForm, cookie: e.target.value })}
-                  placeholder="更新账号Cookie"
+                  placeholder="留空表示不修改"
                   className="ios-input h-28 w-full resize-y rounded-md px-3 py-2.5 font-mono text-xs"
                 />
-                <p className="text-xs text-gray-500 mt-1">当前Cookie长度: {editForm.cookie.length} 字符</p>
+                <p className="text-xs text-gray-500 mt-1">
+                  {editForm.cookie
+                    ? `将写入新 Cookie（${editForm.cookie.length} 字符）`
+                    : cookieHint(editingAccount)}
+                </p>
               </div>
 
               {/* 自动确认收货 */}
@@ -1023,7 +1055,7 @@ const AccountList: React.FC<{ isActive?: boolean }> = ({ isActive = true }) => {
                         type={editForm.showLoginPassword ? 'text' : 'password'}
                         value={editForm.login_password}
                         onChange={(e) => setEditForm({ ...editForm, login_password: e.target.value })}
-                        placeholder="用于自动登录"
+                        placeholder="留空表示不修改"
                         className="ios-input w-full rounded-md px-3 py-2.5 pr-11"
                       />
                       <button

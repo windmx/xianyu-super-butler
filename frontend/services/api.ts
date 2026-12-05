@@ -897,12 +897,41 @@ export const deletePersonalBlacklist = async (entryId: number): Promise<void> =>
 };
 
 // Rules - 关键词回复规则 (使用关键词API)
+/** 关键词规则稳定 ID：keyword + item_id，避免用数组下标在增删后错位 */
+const replyRuleStableId = (keyword: string, itemId?: string | null) =>
+  `${encodeURIComponent(keyword || '')}||${itemId || ''}`;
+
+const findReplyRuleIndex = (
+  keywords: Array<{ keyword?: string; item_id?: string }>,
+  id: string,
+  fallbackKeyword?: string,
+  fallbackItemId?: string | null,
+) => {
+  const byId = keywords.findIndex(
+    (item) => replyRuleStableId(item.keyword || '', item.item_id || '') === id
+  );
+  if (byId >= 0) return byId;
+  // 兼容旧版以数组下标为 id 的客户端缓存
+  const asIndex = Number.parseInt(id, 10);
+  if (Number.isInteger(asIndex) && asIndex >= 0 && asIndex < keywords.length && !id.includes('||')) {
+    return asIndex;
+  }
+  if (fallbackKeyword !== undefined) {
+    return keywords.findIndex(
+      (item) =>
+        (item.keyword || '') === fallbackKeyword &&
+        (item.item_id || '') === (fallbackItemId || '')
+    );
+  }
+  return -1;
+};
+
 export const getReplyRules = async (cookieId?: string): Promise<ReplyRule[]> => {
     if (!cookieId) return [];
     const res = await get<any>(`/keywords-with-item-id/${cookieId}`);
     const keywords = Array.isArray(res) ? res : [];
-    return keywords.map((item: any, index: number) => ({
-        id: String(index),
+    return keywords.map((item: any) => ({
+        id: replyRuleStableId(item.keyword || '', item.item_id || ''),
         keyword: item.keyword || '',
         reply_content: item.reply || '',
         // 透传商品绑定，编辑时据此保留 item_id，UI 也能看到已绑定商品
@@ -919,8 +948,8 @@ export const updateReplyRule = async (rule: Partial<ReplyRule>, cookieId: string
 
     // 更新或添加关键词
     if (rule.id) {
-        const index = parseInt(rule.id);
-        if (index >= 0 && index < keywords.length) {
+        const index = findReplyRuleIndex(keywords, rule.id, rule.keyword, rule.item_id);
+        if (index >= 0) {
             // 编辑时保留原记录的 item_id（后端按 keyword+item_id 做唯一键），
             // 否则商品专属关键词会被静默改成通用关键词；type/image_url 一并保留
             keywords[index] = {
@@ -944,8 +973,8 @@ export const updateReplyRule = async (rule: Partial<ReplyRule>, cookieId: string
 export const deleteReplyRule = async (id: string, cookieId: string): Promise<any> => {
     const existing = await get<any>(`/keywords-with-item-id/${cookieId}`);
     const keywords = Array.isArray(existing) ? existing : [];
-    const index = parseInt(id);
-    if (index >= 0 && index < keywords.length) {
+    const index = findReplyRuleIndex(keywords, id);
+    if (index >= 0) {
         keywords.splice(index, 1);
     }
     return post(`/keywords-with-item-id/${cookieId}`, { keywords });
