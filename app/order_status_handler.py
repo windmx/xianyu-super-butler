@@ -1033,10 +1033,9 @@ class OrderStatusHandler:
                             logger.info(f"✅ 通过消息哈希匹配到待处理的系统消息: {pending_msg['send_message']}")
                             break
                 
-                # 如果没有匹配到，使用FIFO原则
-                if not pending_msg and self._pending_system_messages[cookie_id]:
-                    pending_msg = self._pending_system_messages[cookie_id].pop(0)
-                    logger.info(f"✅ 使用FIFO原则处理待处理的系统消息: {pending_msg['send_message']}")
+                # 仅哈希精确匹配，不再 FIFO 误绑其他系统消息
+                if not pending_msg:
+                    logger.info(f"ℹ️ 订单 {order_id} 未匹配到哈希一致的待处理系统消息，跳过")
                 
                 if pending_msg:
                     logger.info(f"🔄 开始处理待处理的系统消息: {pending_msg['send_message']}")
@@ -1085,10 +1084,9 @@ class OrderStatusHandler:
                             logger.info(f"通过消息哈希匹配到待处理的红色提醒消息: {pending_msg['red_reminder']}")
                             break
                 
-                # 如果没有匹配到，使用FIFO原则
-                if not pending_msg and self._pending_red_reminder_messages[cookie_id]:
-                    pending_msg = self._pending_red_reminder_messages[cookie_id].pop(0)
-                    logger.info(f"使用FIFO原则处理待处理的红色提醒消息: {pending_msg['red_reminder']}")
+                # 仅哈希精确匹配，不再 FIFO 误绑
+                if not pending_msg:
+                    logger.info(f"订单 {order_id} 未匹配到哈希一致的待处理红色提醒消息，跳过")
                 
                 if pending_msg:
                     logger.info(f"检测到订单 {order_id} ID已提取，开始处理待处理的红色提醒消息: {pending_msg['red_reminder']}")

@@ -44,16 +44,62 @@ class CookieManager:
             logger.error(f"从数据库加载数据失败: {e}")
 
     def reload_from_db(self):
-        """重新从数据库加载所有数据（用于备份导入后刷新）"""
+        """重新从数据库加载所有数据（用于备份导入后刷新）。
+
+        重载后：停掉已删除/已禁用账号的任务，并为新增且启用的账号确保任务。
+        remove_cookie 仍负责显式删除时的清理；此处不立刻 pop _task_locks，
+        以便取消流程仍可拿到锁。
+        """
         logger.info("重新从数据库加载数据...")
+        old_cookie_ids = set(self.cookies.keys())
         old_cookies_count = len(self.cookies)
         old_keywords_count = len(self.keywords)
 
         # 重新加载数据
         self._load_from_db()
 
+        new_cookie_ids = set(self.cookies.keys())
         new_cookies_count = len(self.cookies)
         new_keywords_count = len(self.keywords)
+
+        removed_ids = old_cookie_ids - new_cookie_ids
+        for cookie_id in removed_ids:
+            try:
+                self.remove_cookie(cookie_id)
+            except Exception as e:
+                logger.warning(f"重载后停止已删除账号任务失败 {cookie_id}: {e}")
+
+        # 已存在但被禁用的：停止任务
+        for cookie_id in list(self.tasks.keys()):
+            if cookie_id in new_cookie_ids and not self.get_cookie_status(cookie_id):
+                try:
+                    task = self.tasks.get(cookie_id)
+                    if task and not task.done():
+                        task.cancel()
+                except Exception as e:
+                    logger.warning(f"重载后取消禁用账号任务失败 {cookie_id}: {e}")
+
+        # 新增或启用的：确保任务
+        for cookie_id, cookie_value in self.cookies.items():
+            if not self.get_cookie_status(cookie_id):
+                continue
+            try:
+                user_id = None
+                try:
+                    details = db_manager.get_cookie_details(cookie_id)
+                    if details:
+                        user_id = details.get('user_id')
+                except Exception:
+                    pass
+                self.ensure_cookie_task(
+                    cookie_id,
+                    cookie_value,
+                    user_id=user_id,
+                    restart=False,
+                    save_to_db=False,
+                )
+            except Exception as e:
+                logger.warning(f"重载后确保账号任务失败 {cookie_id}: {e}")
 
         logger.info(f"数据重新加载完成: Cookie {old_cookies_count} -> {new_cookies_count}, 关键字组 {old_keywords_count} -> {new_keywords_count}")
         return True

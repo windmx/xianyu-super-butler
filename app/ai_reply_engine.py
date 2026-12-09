@@ -759,7 +759,7 @@ class AIReplyEngine:
                     )
 
                 # 4. 获取议价次数
-                bargain_count = max(0, self.get_bargain_count(chat_id, cookie_id) - (1 if intent == "price" else 0))
+                bargain_count = max(0, self.get_bargain_count(chat_id, cookie_id, item_id=item_id) - (1 if intent == "price" else 0))
 
                 # 5. 检查议价轮数限制 (P0-1 竞争条件风险点 - 遵照指示未修改)
                 if intent == "price":
@@ -817,7 +817,14 @@ class AIReplyEngine:
                 if intent == "price":
                     floor = self._resolve_price_floor(item_info, settings)
                     offered = self._lowest_price_in(reply) if floor is not None else None
-                    if floor is not None and offered is not None and offered < floor:
+                    if floor is not None and offered is None:
+                        # 议价意图下回复不含数字报价，视为拒绝继续议价
+                        logger.info(
+                            f"AI 议价回复无报价数字（账号={cookie_id}），改用拒绝话术。"
+                            f"原回复: {reply[:80]}"
+                        )
+                        reply = self.PRICE_REFUSE_REPLY
+                    elif floor is not None and offered is not None and offered < floor:
                         logger.warning(
                             f"AI 报价 {offered} 低于底价 {floor:.2f}（账号={cookie_id}），"
                             f"改用拒绝话术。原回复: {reply[:80]}"
@@ -922,15 +929,22 @@ class AIReplyEngine:
         except Exception as e:
             logger.error(f"保存对话记录失败: {e}")
             return None
-    def get_bargain_count(self, chat_id: str, cookie_id: str) -> int:
-        """获取议价次数"""
+    def get_bargain_count(self, chat_id: str, cookie_id: str, item_id: str = None) -> int:
+        """获取议价次数；提供 item_id 时按商品隔离计数。"""
         try:
             with db_manager.lock:
                 cursor = db_manager.conn.cursor()
-                cursor.execute('''
-                SELECT COUNT(*) FROM ai_conversations 
-                WHERE chat_id = ? AND cookie_id = ? AND intent = 'price' AND role = 'user'
-                ''', (chat_id, cookie_id))
+                if item_id:
+                    cursor.execute('''
+                    SELECT COUNT(*) FROM ai_conversations 
+                    WHERE chat_id = ? AND cookie_id = ? AND item_id = ?
+                      AND intent = 'price' AND role = 'user'
+                    ''', (chat_id, cookie_id, item_id))
+                else:
+                    cursor.execute('''
+                    SELECT COUNT(*) FROM ai_conversations 
+                    WHERE chat_id = ? AND cookie_id = ? AND intent = 'price' AND role = 'user'
+                    ''', (chat_id, cookie_id))
                 
                 result = cursor.fetchone()
                 return result[0] if result else 0

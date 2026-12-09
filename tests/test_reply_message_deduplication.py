@@ -56,18 +56,25 @@ class ReplyMessageDeduplicationTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.gather(*self.tasks)
 
     async def test_new_messages_with_identical_text_both_reach_reply(self):
-        await self.receive("message-1", 1791861543000)
-        await self.receive("message-2", 1791861695000)
+        # 使用“当前时间附近”的时间戳，避免被 MESSAGE_EXPIRE_TIME 过期过滤
+        import time
+        now_ms = int(time.time() * 1000)
+        await self.receive("message-1", now_ms - 1000)
+        await self.receive("message-2", now_ms)
         self.assertEqual(self.live._process_chat_message_reply.await_count, 2)
         self.assertEqual(set(self.live.processed_message_ids), {"message-1", "message-2"})
 
     async def test_redelivery_of_same_message_is_ignored(self):
-        await self.receive("message-1", 1791861543000)
-        await self.receive("message-1", 1791861543000)
+        import time
+        now_ms = int(time.time() * 1000)
+        await self.receive("message-1", now_ms)
+        await self.receive("message-1", now_ms)
         self.live._process_chat_message_reply.assert_awaited_once()
 
     async def test_missing_id_uses_actual_message_timestamp(self):
-        await self.receive(None, 1791861543000)
-        await self.receive(None, 1791861695000)
+        import time
+        now_ms = int(time.time() * 1000)
+        await self.receive(None, now_ms - 1000)
+        await self.receive(None, now_ms)
         self.assertEqual(self.live._process_chat_message_reply.await_count, 2)
         self.assertNotIn("chat-1_你好_0", self.live.processed_message_ids)

@@ -123,7 +123,10 @@ const Dashboard: React.FC = () => {
   // 几个饼图并排时颜色打架，也压不住整站的黄色主题。
   const COLORS = ['#ffe100', '#f5c800', '#ffd426', '#e8c86a', '#8fc7a8', '#c9b8e8'];
 
-  const loadAnalytics = async (range: TimeRange) => {
+  const analyticsGenRef = useRef(0);
+
+  const loadAnalytics = async (range: TimeRange, options?: { isCancelled?: () => boolean }) => {
+    const gen = ++analyticsGenRef.current;
     const now = new Date();
     const params = resolveDateRange(range, customStartDate, customEndDate, now);
 
@@ -140,6 +143,7 @@ const Dashboard: React.FC = () => {
       getOrderAnalytics(params),
       previousRequest,
     ]);
+    if (options?.isCancelled?.() || gen !== analyticsGenRef.current) return;
     setAnalytics(currentAnalytics);
     setPreviousAnalytics(previousPeriodAnalytics);
     analyticsRef.current = true;
@@ -260,7 +264,8 @@ const Dashboard: React.FC = () => {
 
     const loadRange = async () => {
       try {
-        await loadAnalytics(timeRange);
+        await loadAnalytics(timeRange, { isCancelled: () => cancelled });
+        if (cancelled) return;
       } catch (error) {
         if (cancelled) return;
         console.error('加载订单分析失败:', error);
@@ -281,15 +286,26 @@ const Dashboard: React.FC = () => {
 
   // 加载订单列表：与图表共用同一套本地日期范围
   useEffect(() => {
+    let cancelled = false;
     const { start_date, end_date } = resolveDateRange(timeRange, customStartDate, customEndDate);
 
     setOrdersLoading(true);
     getValidOrders({ start_date, end_date })
       .then(orders => {
+        if (cancelled) return;
         setValidOrders(orders);
       })
-      .catch(console.error)
-      .finally(() => setOrdersLoading(false));
+      .catch(error => {
+        if (cancelled) return;
+        console.error(error);
+      })
+      .finally(() => {
+        if (!cancelled) setOrdersLoading(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
   }, [timeRange, customStartDate, customEndDate]);
 
   // 失败优先于 loading：stats/analytics 仍为 null 时如果先判空会把错误页挡成永久转圈

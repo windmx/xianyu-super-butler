@@ -25,7 +25,8 @@ services:
       SQL_LOG_ENABLED: "${SQL_LOG_ENABLED:-true}"
       SQL_LOG_LEVEL: "${SQL_LOG_LEVEL:-INFO}"
       ADMIN_USERNAME: "${ADMIN_USERNAME:-admin}"
-      ADMIN_PASSWORD: "${ADMIN_PASSWORD:-admin123}"
+      # 务必在 .env 中设置强密码；空默认值避免无意使用弱口令。首次建库后改 .env 不会改库内密码。
+      ADMIN_PASSWORD: "${ADMIN_PASSWORD:-}"
       SESSION_TIMEOUT: "${SESSION_TIMEOUT:-3600}"
       MULTIUSER_ENABLED: "${MULTIUSER_ENABLED:-true}"
       USER_REGISTRATION_ENABLED: "${USER_REGISTRATION_ENABLED:-true}"

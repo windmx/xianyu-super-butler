@@ -11,7 +11,8 @@
 #   3. 内存上限给到 3G。Chromium 冷启动峰值就要 300~500M，2G 容易被 OOM
 #      杀掉，配合 restart 策略会变成反复重启、CPU 一直满。
 #
-# 使用前请注意：默认账号是 admin / admin123，登录后立刻改密码。
+# 使用前请注意：下面仍带有示例密码 admin123 以便 NAS 图形界面可直接粘贴启动；
+# 【安全警告】上线后请立刻在后台改掉管理员密码，切勿长期使用默认口令。
 #
 # 启动：docker compose -f docker-compose.nas.yml up -d
 

@@ -117,6 +117,16 @@ async def fetch_remote(url: str) -> Optional[Dict[str, Any]]:
     import aiohttp
 
     try:
+        from app.services.url_guard import UnsafeUrlError, validate_public_http_url
+        url = validate_public_http_url(url)
+    except UnsafeUrlError as exc:
+        _cache['error'] = f'公告地址不安全: {exc}'
+        return None
+    except Exception as exc:
+        _cache['error'] = f'公告地址校验失败: {exc}'
+        return None
+
+    try:
         timeout = aiohttp.ClientTimeout(total=FETCH_TIMEOUT)
         async with aiohttp.ClientSession(timeout=timeout) as session:
             async with session.get(url) as resp:

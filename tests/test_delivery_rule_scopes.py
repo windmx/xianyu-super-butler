@@ -33,6 +33,10 @@ class DeliveryRuleScopeTests(unittest.TestCase):
         self.product_card = cursor.lastrowid
         self.manager.conn.commit()
 
+        # 全局规则按 cookies.user_id 隔离，需要先有归属账号
+        self.manager.save_cookie("seller-a", "v=a", user_id=1)
+        self.manager.save_cookie("seller-b", "v=b", user_id=1)
+
         self.manager.create_delivery_rule("会员", self.global_card, user_id=1)
         self.manager.create_delivery_rule(
             "会员", self.account_card, user_id=1, cookie_id="seller-a"
